@@ -2,17 +2,17 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_NAME="DNSChanger.app"
+APP_NAME="WiFi Chill Shield.app"
 BUILD_DIR="$ROOT_DIR/build"
 APP_BUNDLE="$BUILD_DIR/$APP_NAME"
 
-echo "==> Building DNSChanger and dnschangerd (release)..."
+echo "==> Building WiFiChillShield and wifichillshieldd (release)..."
 cd "$ROOT_DIR"
 swift build -c release
 
 BIN_DIR="$(swift build -c release --show-bin-path)"
-APP_BIN="$BIN_DIR/DNSChanger"
-DAEMON_BIN="$BIN_DIR/dnschangerd"
+APP_BIN="$BIN_DIR/WiFiChillShield"
+DAEMON_BIN="$BIN_DIR/wifichillshieldd"
 
 if [[ ! -x "$APP_BIN" ]] || [[ ! -x "$DAEMON_BIN" ]]; then
     echo "Error: Expected release binaries not found in $BIN_DIR" >&2
@@ -20,17 +20,17 @@ if [[ ! -x "$APP_BIN" ]] || [[ ! -x "$DAEMON_BIN" ]]; then
 fi
 
 echo "==> Assembling $APP_BUNDLE..."
-rm -rf "$APP_BUNDLE"
+rm -rf "$APP_BUNDLE" "$BUILD_DIR/DNSChanger.app"
 mkdir -p \
     "$APP_BUNDLE/Contents/MacOS" \
     "$APP_BUNDLE/Contents/Library/HelperTools" \
     "$APP_BUNDLE/Contents/Resources"
 
-cp "$APP_BIN" "$APP_BUNDLE/Contents/MacOS/DNSChanger"
-cp "$DAEMON_BIN" "$APP_BUNDLE/Contents/Library/HelperTools/dnschangerd"
+cp "$APP_BIN" "$APP_BUNDLE/Contents/MacOS/WiFiChillShield"
+cp "$DAEMON_BIN" "$APP_BUNDLE/Contents/Library/HelperTools/wifichillshieldd"
 cp "$ROOT_DIR/Resources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
-cp "$ROOT_DIR/Resources/com.dnschanger.daemon.plist" "$APP_BUNDLE/Contents/Resources/com.dnschanger.daemon.plist"
-chmod 755 "$APP_BUNDLE/Contents/MacOS/DNSChanger" "$APP_BUNDLE/Contents/Library/HelperTools/dnschangerd"
+cp "$ROOT_DIR/Resources/com.wifichillshield.daemon.plist" "$APP_BUNDLE/Contents/Resources/com.wifichillshield.daemon.plist"
+chmod 755 "$APP_BUNDLE/Contents/MacOS/WiFiChillShield" "$APP_BUNDLE/Contents/Library/HelperTools/wifichillshieldd"
 
 # Sign with an available Apple Development identity if present; otherwise fall back to ad-hoc signing.
 SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
@@ -40,11 +40,11 @@ fi
 
 if [[ -n "$SIGN_IDENTITY" ]]; then
     echo "==> Code-signing with identity: $SIGN_IDENTITY"
-    codesign --force --options runtime --sign "$SIGN_IDENTITY" "$APP_BUNDLE/Contents/Library/HelperTools/dnschangerd"
+    codesign --force --options runtime --sign "$SIGN_IDENTITY" "$APP_BUNDLE/Contents/Library/HelperTools/wifichillshieldd"
     codesign --force --options runtime --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
 else
     echo "==> Code-signing ad-hoc (-)"
-    codesign --force --sign - "$APP_BUNDLE/Contents/Library/HelperTools/dnschangerd"
+    codesign --force --sign - "$APP_BUNDLE/Contents/Library/HelperTools/wifichillshieldd"
     codesign --force --sign - "$APP_BUNDLE"
 fi
 

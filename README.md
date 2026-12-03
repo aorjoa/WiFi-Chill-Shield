@@ -1,21 +1,21 @@
-# DNSChanger
+# WiFi Chill Shield
 
 A lightweight native macOS menu bar application that automatically switches active network interfaces to **encrypted Cloudflare `1.1.1.1` DNS-over-HTTPS (DoH)** once captive portal login is complete — keeping local DHCP DNS active only while the captive popup needs it.
 
 <p align="center">
-  <img src="docs/images/hero-preview.png" alt="DNSChanger macOS Menu Bar App — Secure 1.1.1.1 DoH and Captive Portal Waiting states" width="760">
+  <img src="docs/images/hero-preview.png" alt="WiFi Chill Shield macOS Menu Bar App — Secure 1.1.1.1 DoH and Captive Portal Waiting states" width="760">
 </p>
 
-## Why DNSChanger?
+## Why WiFi Chill Shield?
 
-Public Wi-Fi networks (hotels, cafes, airports) require local DHCP DNS during the captive login popup, but keeping the router's DNS afterward lets the local network inspect or hijack every domain you visit. **DNSChanger** automates the entire handoff silently:
+Public Wi-Fi networks (hotels, cafes, airports) require local DHCP DNS during the captive login popup, but keeping the router's DNS afterward lets the local network inspect or hijack every domain you visit. **WiFi Chill Shield** automates the entire handoff silently:
 
-- **Automatic Captive Portal Handoff** — On every Wi-Fi switch, new active interface, wake from sleep, or mid-session captive expiry, DNSChanger reverts active interfaces to local DHCP DNS so the captive login page loads cleanly.
-- **Auto Sign-In for AIS WiFi & True WiFi** — Click the top-right gear (`⚙`) icon to save your `@ AIS SUPER WiFi` / `AISwifi` and `@ TRUEWIFI` credentials in **macOS Keychain**. When a matching captive portal appears, DNSChanger signs in silently in the background via WebKit and switches straight to encrypted `1.1.1.1` DoH.
-- **True Encrypted DNS (`1.1.1.1` DoH)** — Once `captive.apple.com` confirms internet access and `https://1.1.1.1/dns-query` responds over TLS (IP-SAN, zero bootstrap DNS loop; automatic failover to `1.0.0.1`), DNSChanger routes DNS through a built-in native Swift UDP+TCP DoH proxy on `127.0.0.1:53`.
+- **Automatic Captive Portal Handoff** — On every Wi-Fi switch, new active interface, wake from sleep, or mid-session captive expiry, WiFi Chill Shield reverts active interfaces to local DHCP DNS so the captive login page loads cleanly.
+- **Auto Sign-In for AIS WiFi & True WiFi** — Click the top-right gear (`⚙`) icon to save your `@ AIS SUPER WiFi` / `AISwifi` and `@ TRUEWIFI` credentials in **macOS Keychain**. When a matching captive portal appears, WiFi Chill Shield signs in silently in the background via WebKit and switches straight to encrypted `1.1.1.1` DoH.
+- **True Encrypted DNS (`1.1.1.1` DoH)** — Once `captive.apple.com` confirms internet access and `https://1.1.1.1/dns-query` responds over TLS (IP-SAN, zero bootstrap DNS loop; automatic failover to `1.0.0.1`), WiFi Chill Shield routes DNS through a built-in native Swift UDP+TCP DoH proxy on `127.0.0.1:53`.
 - **Optional Disable IPv6** — One-click toggle to disable IPv6 on active interfaces while protected (preventing IPv6 DNS leaks), while preserving and restoring your original `Automatic` / `LinkLocal` IPv6 config during captive portals, pause, quit, or uninstall.
 - **Tiny Top-Right Menu Bar Icon** — Runs silently as an `LSUIElement` agent (no Dock icon), turning into a **green outline** as soon as encrypted `1.1.1.1` DNS is active.
-- **Launch at Login & Zero Repeated Password Prompts** — Uses native `SMAppService` for login startup and a one-time-authorized LaunchDaemon (`dnschangerd`) so subsequent DNS switches happen silently.
+- **Launch at Login & Zero Repeated Password Prompts** — Uses native `SMAppService` for login startup and a one-time-authorized LaunchDaemon (`wifichillshieldd`) so subsequent DNS switches happen silently.
 - **Zero Location Services Permission** — Detects Wi-Fi changes via macOS `SCDynamicStore` (`ProfileID`, router, DHCP, and `CaptiveNetwork` state) without requesting Location access.
 
 ---
@@ -23,14 +23,14 @@ Public Wi-Fi networks (hotels, cafes, airports) require local DHCP DNS during th
 ## Auto Sign-In for AIS WiFi & True WiFi
 
 <p align="center">
-  <img src="docs/images/settings-autologin.png" alt="DNSChanger Auto Sign-In Settings for AIS WiFi and True WiFi" width="760">
+  <img src="docs/images/settings-autologin.png" alt="WiFi Chill Shield Auto Sign-In Settings for AIS WiFi and True WiFi" width="760">
 </p>
 
 Click the **gear (`⚙`)** icon at the top-right of the menu bar popover to configure automatic sign-in:
 
 - **AIS WiFi** (`@ AIS SUPER WiFi` / `AISwifi`) — Mobile number & WiFi password (`*388*1#`).
 - **True WiFi** (`@ TRUEWIFI` / `TrueMove H`) — TrueID / mobile & WiFi password (`*871*4#`).
-- **Keychain-only storage** — Passwords are stored encrypted in your macOS Login Keychain (`com.dnschanger.app.captive-login`) and never written to plaintext files.
+- **Keychain-only storage** — Passwords are stored encrypted in your macOS Login Keychain (`com.wifichillshield.app.captive-login`) and never written to plaintext files.
 - **Safety guards** — Submits at most once per captive portal session (preventing account lockout) and immediately stops with a fallback button if a CAPTCHA challenge is present.
 
 ---
@@ -38,7 +38,7 @@ Click the **gear (`⚙`)** icon at the top-right of the menu bar popover to conf
 ## Menu Bar Icon States
 
 <p align="center">
-  <img src="docs/images/menubar-icons.png" alt="DNSChanger Menu Bar Icon States" width="760">
+  <img src="docs/images/menubar-icons.png" alt="WiFi Chill Shield Menu Bar Icon States" width="760">
 </p>
 
 | Icon Appearance | State | Behavior |
@@ -54,7 +54,7 @@ Click the **gear (`⚙`)** icon at the top-right of the menu bar popover to conf
 
 ```mermaid
 flowchart LR
-    UI["DNSChanger.app\n(Menu Bar UI • LSUIElement)"] <-->|"Unix Socket IPC\n/var/run/dnschangerd.sock"| SM["dnschangerd\n(ProtectionStateMachine + SCDynamicStore)"]
+    UI["WiFi Chill Shield.app\n(Menu Bar UI • LSUIElement)"] <-->|"Unix Socket IPC\n/var/run/wifichillshieldd.sock"| SM["wifichillshieldd\n(ProtectionStateMachine + SCDynamicStore)"]
     SM -->|"127.0.0.1 or DHCP"| SC["macOS SCPreferences\n(DNS + optional IPv6 Off)"]
     MDNS["macOS mDNSResponder"] -->|"UDP / TCP :53"| PROXY["LocalDNSProxy\n(127.0.0.1:53)"]
     PROXY -->|"HTTPS POST\napplication/dns-message"| CF["Cloudflare DoH\nhttps://1.1.1.1/dns-query\n(failover: 1.0.0.1)"]
@@ -62,7 +62,7 @@ flowchart LR
 
 ### Fail-Safe DHCP & IPv6 Recovery
 
-DNSChanger never leaves your Mac stranded without DNS:
+WiFi Chill Shield never leaves your Mac stranded without DNS:
 - Verifies `127.0.0.1:53` is bound **and** `https://1.1.1.1/dns-query` responds before changing system DNS.
 - Tracks only services it modified (`managed-services.json` / `managed-ipv6.json`) and restores local DHCP DNS + original IPv6 settings on `SIGTERM`/`SIGINT`, explicit Quit, Pause, uninstall, or consecutive DoH health-check failures.
 
@@ -79,7 +79,7 @@ DNSChanger never leaves your Mac stranded without DNS:
 git clone https://github.com/aorjoa/DNS-Changer.git
 cd DNS-Changer
 
-# Build and install /Applications/DNSChanger.app, then launch it
+# Build and install "/Applications/WiFi Chill Shield.app", then launch it
 ./scripts/install.sh
 ```
 
@@ -103,10 +103,10 @@ Or install both the app and the privileged helper daemon together from the termi
 ## Development & Tests
 
 ```bash
-# Run all unit & integration tests (DNS wire protocol, state machine, captive prober, local UDP/TCP proxy, IPC)
+# Run all 43 unit & integration tests (DNS wire protocol, state machine, captive prober, local UDP/TCP proxy, IPC, WebKit mock portals, menu bar icons)
 swift test
 
-# Build signed release bundle into ./build/DNSChanger.app
+# Build signed release bundle into "./build/WiFi Chill Shield.app"
 ./scripts/build-app.sh
 ```
 
@@ -118,4 +118,4 @@ Click **Uninstall Helper…** inside the menu bar popover, or run:
 ./scripts/uninstall.sh
 ```
 
-This cleanly unloads `com.dnschanger.daemon`, restores local DHCP DNS and IPv6 settings, and removes `/Applications/DNSChanger.app`, `/Library/LaunchDaemons/com.dnschanger.daemon.plist`, and `/Library/Application Support/DNSChanger`.
+This cleanly unloads `com.wifichillshield.daemon`, restores local DHCP DNS and IPv6 settings, and removes `/Applications/WiFi Chill Shield.app`, `/Library/LaunchDaemons/com.wifichillshield.daemon.plist`, and `/Library/Application Support/WiFiChillShield`.

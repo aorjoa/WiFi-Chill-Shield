@@ -5,21 +5,21 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleExecutable</key>
-    <string>DNSChanger</string>
+    <string>WiFiChillShield</string>
     <key>CFBundleIdentifier</key>
-    <string>com.dnschanger.app</string>
+    <string>com.wifichillshield.app</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>DNSChanger</string>
+    <string>WiFi Chill Shield</string>
     <key>CFBundleDisplayName</key>
-    <string>DNSChanger</string>
+    <string>WiFi Chill Shield</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>1.1.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>

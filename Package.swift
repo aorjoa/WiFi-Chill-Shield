@@ -3,37 +3,37 @@
 import PackageDescription
 
 let package = Package(
-    name: "DNSChanger",
+    name: "WiFiChillShield",
     platforms: [
         .macOS(.v13)
     ],
     products: [
         .library(
-            name: "DNSChangerCore",
-            targets: ["DNSChangerCore"]
+            name: "WiFiChillShieldCore",
+            targets: ["WiFiChillShieldCore"]
         ),
         .library(
-            name: "DNSChangerApp",
-            targets: ["DNSChangerApp"]
+            name: "WiFiChillShieldApp",
+            targets: ["WiFiChillShieldApp"]
         ),
         .executable(
-            name: "dnschangerd",
-            targets: ["dnschangerd"]
+            name: "wifichillshieldd",
+            targets: ["wifichillshieldd"]
         ),
         .executable(
-            name: "DNSChanger",
-            targets: ["DNSChanger"]
+            name: "WiFiChillShield",
+            targets: ["WiFiChillShield"]
         )
     ],
     targets: [
         .target(
-            name: "DNSChangerCore",
-            path: "Sources/DNSChangerCore"
+            name: "WiFiChillShieldCore",
+            path: "Sources/WiFiChillShieldCore"
         ),
         .target(
-            name: "DNSChangerApp",
-            dependencies: ["DNSChangerCore"],
-            path: "Sources/DNSChangerApp",
+            name: "WiFiChillShieldApp",
+            dependencies: ["WiFiChillShieldCore"],
+            path: "Sources/WiFiChillShieldApp",
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
@@ -43,23 +43,23 @@ let package = Package(
             ]
         ),
         .executableTarget(
-            name: "dnschangerd",
-            dependencies: ["DNSChangerCore"],
-            path: "Sources/dnschangerd",
+            name: "wifichillshieldd",
+            dependencies: ["WiFiChillShieldCore"],
+            path: "Sources/wifichillshieldd",
             linkerSettings: [
                 .linkedFramework("SystemConfiguration"),
                 .linkedFramework("IOKit")
             ]
         ),
         .executableTarget(
-            name: "DNSChanger",
-            dependencies: ["DNSChangerApp"],
-            path: "Sources/DNSChanger"
+            name: "WiFiChillShield",
+            dependencies: ["WiFiChillShieldApp"],
+            path: "Sources/WiFiChillShield"
         ),
         .testTarget(
-            name: "DNSChangerTests",
-            dependencies: ["DNSChangerCore", "DNSChangerApp"],
-            path: "Tests/DNSChangerTests",
+            name: "WiFiChillShieldTests",
+            dependencies: ["WiFiChillShieldCore", "WiFiChillShieldApp"],
+            path: "Tests/WiFiChillShieldTests",
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("WebKit")
