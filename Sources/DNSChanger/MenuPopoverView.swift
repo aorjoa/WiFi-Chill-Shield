@@ -5,13 +5,38 @@ import DNSChangerCore
 struct MenuPopoverView: View {
     @ObservedObject var ipcClient: DaemonIPCClient
     @ObservedObject var loginItem: LoginItemManager
+    @ObservedObject var autoLoginStore: CaptiveAutoLoginStore
+    @ObservedObject var autoLoginManager: CaptiveAutoLoginManager
+    let onSettingsVisibilityChanged: (Bool) -> Void
     let onQuit: () -> Void
 
+    @State private var showingSettings = false
     @State private var isInstallingHelper = false
     @State private var actionError: String?
     @State private var showingUninstallConfirmation = false
 
     var body: some View {
+        Group {
+            if showingSettings {
+                SettingsView(autoLoginStore: autoLoginStore) {
+                    setShowingSettings(false)
+                }
+            } else {
+                mainView
+            }
+        }
+        .onAppear {
+            ipcClient.refreshHelperInstalledStatus()
+            loginItem.refresh()
+        }
+        .onDisappear {
+            if showingSettings {
+                setShowingSettings(false)
+            }
+        }
+    }
+
+    private var mainView: some View {
         VStack(alignment: .leading, spacing: 12) {
             headerSection
 
@@ -45,10 +70,11 @@ struct MenuPopoverView: View {
         }
         .padding(14)
         .frame(width: 310)
-        .onAppear {
-            ipcClient.refreshHelperInstalledStatus()
-            loginItem.refresh()
-        }
+    }
+
+    private func setShowingSettings(_ visible: Bool) {
+        showingSettings = visible
+        onSettingsVisibilityChanged(visible)
     }
 
     // MARK: - Sections
@@ -73,7 +99,27 @@ struct MenuPopoverView: View {
                     .foregroundColor(.secondary)
                     .lineLimit(2)
             }
-            Spacer()
+            Spacer(minLength: 4)
+
+            Button {
+                setShowingSettings(true)
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                    if autoLoginStore.hasAnyConfiguredEnabledProvider {
+                        Circle()
+                            .fill(Color.green)
+                            .frame(width: 6, height: 6)
+                            .offset(x: -2, y: 2)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .help("Auto Sign-In Settings (AIS WiFi & True WiFi)")
         }
     }
 
@@ -162,6 +208,8 @@ struct MenuPopoverView: View {
             .toggleStyle(.switch)
 
             if ipcClient.status.state == .captivePortalWaiting {
+                captiveAutoLoginBanner
+
                 Button {
                     openCaptivePortalPage()
                 } label: {
@@ -170,6 +218,15 @@ struct MenuPopoverView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.orange)
+            } else if case .succeeded(let provider) = autoLoginManager.uiStatus {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundColor(.green)
+                        .font(.caption)
+                    Text("Signed in to \(provider.displayName) automatically")
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
             }
 
             HStack {
@@ -197,6 +254,56 @@ struct MenuPopoverView: View {
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var captiveAutoLoginBanner: some View {
+        switch autoLoginManager.uiStatus {
+        case .checkingPortal:
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Checking captive portal for auto sign-in…")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
+        case .signingIn(let provider):
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Signing in to \(provider.displayName)…")
+                    .font(.caption2)
+                    .foregroundColor(.orange)
+            }
+        case .submitted(let provider):
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Submitted \(provider.displayName) — verifying internet…")
+                    .font(.caption2)
+                    .foregroundColor(.orange)
+            }
+        case .needsManualAction(_, let reason):
+            VStack(alignment: .leading, spacing: 6) {
+                Text(reason)
+                    .font(.caption2)
+                    .foregroundColor(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                if autoLoginStore.hasAnyConfiguredEnabledProvider {
+                    Button {
+                        autoLoginManager.retryNow(portalURLString: ipcClient.status.captivePortalURL)
+                    } label: {
+                        Label("Retry Auto Sign-In", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.caption)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+        case .idle, .succeeded:
+            EmptyView()
         }
     }
 

@@ -12,6 +12,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private let ipcClient = DaemonIPCClient()
     private let loginItem = LoginItemManager()
+    private let autoLoginStore = CaptiveAutoLoginStore()
+    private lazy var autoLoginManager = CaptiveAutoLoginManager(store: autoLoginStore) { [weak self] in
+        self?.ipcClient.forceReprobe()
+    }
+    private var isShowingSettings = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Ensure agent-only menu bar app behavior (no Dock icon)
@@ -27,23 +32,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let contentView = MenuPopoverView(
             ipcClient: ipcClient,
             loginItem: loginItem,
+            autoLoginStore: autoLoginStore,
+            autoLoginManager: autoLoginManager,
+            onSettingsVisibilityChanged: { [weak self] showing in
+                self?.updateSettingsPopoverBehavior(showingSettings: showing)
+            },
             onQuit: { [weak self] in
                 self?.quitCleanly()
             }
         )
 
         let pop = NSPopover()
-        pop.contentSize = NSSize(width: 310, height: 340)
+        pop.contentSize = NSSize(width: 310, height: 360)
         pop.behavior = .transient
         pop.animates = true
         pop.contentViewController = NSHostingController(rootView: contentView)
         self.popover = pop
 
-        // Reactively update the tiny menu bar icon whenever state or daemon connection changes
+        // Reactively update the tiny menu bar icon and captive auto-login whenever daemon state changes
         Publishers.CombineLatest(ipcClient.$status, ipcClient.$isConnected)
             .receive(on: RunLoop.main)
             .sink { [weak self] status, connected in
                 self?.updateStatusBarIcon(state: status.state, connected: connected)
+                if connected {
+                    self?.autoLoginManager.observeDaemonStatus(status)
+                }
             }
             .store(in: &cancellables)
 
@@ -55,11 +68,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Connect to background helper daemon
         ipcClient.start()
 
-        // Dismiss popover when clicking outside
+        // Dismiss popover when clicking outside (paused while editing credentials in Settings)
         eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            guard let self, self.popover.isShown else { return }
+            guard let self, self.popover.isShown, !self.isShowingSettings else { return }
             self.popover.performClose(nil)
         }
+    }
+
+    private func updateSettingsPopoverBehavior(showingSettings: Bool) {
+        isShowingSettings = showingSettings
+        popover.behavior = showingSettings ? .applicationDefined : .transient
     }
 
     func applicationWillTerminate(_ notification: Notification) {

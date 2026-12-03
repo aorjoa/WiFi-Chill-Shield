@@ -11,11 +11,27 @@ A lightweight native macOS menu bar application that automatically switches acti
 Public Wi-Fi networks (hotels, cafes, airports) require local DHCP DNS during the captive login popup, but keeping the router's DNS afterward lets the local network inspect or hijack every domain you visit. **DNSChanger** automates the entire handoff silently:
 
 - **Automatic Captive Portal Handoff** — On every Wi-Fi switch, new active interface, wake from sleep, or mid-session captive expiry, DNSChanger reverts active interfaces to local DHCP DNS so the captive login page loads cleanly.
+- **Auto Sign-In for AIS WiFi & True WiFi** — Click the top-right gear (`⚙`) icon to save your `@ AIS SUPER WiFi` / `AISwifi` and `@ TRUEWIFI` credentials in **macOS Keychain**. When a matching captive portal appears, DNSChanger signs in silently in the background via WebKit and switches straight to encrypted `1.1.1.1` DoH.
 - **True Encrypted DNS (`1.1.1.1` DoH)** — Once `captive.apple.com` confirms internet access and `https://1.1.1.1/dns-query` responds over TLS (IP-SAN, zero bootstrap DNS loop; automatic failover to `1.0.0.1`), DNSChanger routes DNS through a built-in native Swift UDP+TCP DoH proxy on `127.0.0.1:53`.
 - **Optional Disable IPv6** — One-click toggle to disable IPv6 on active interfaces while protected (preventing IPv6 DNS leaks), while preserving and restoring your original `Automatic` / `LinkLocal` IPv6 config during captive portals, pause, quit, or uninstall.
 - **Tiny Top-Right Menu Bar Icon** — Runs silently as an `LSUIElement` agent (no Dock icon), turning into a **green outline** as soon as encrypted `1.1.1.1` DNS is active.
 - **Launch at Login & Zero Repeated Password Prompts** — Uses native `SMAppService` for login startup and a one-time-authorized LaunchDaemon (`dnschangerd`) so subsequent DNS switches happen silently.
 - **Zero Location Services Permission** — Detects Wi-Fi changes via macOS `SCDynamicStore` (`ProfileID`, router, DHCP, and `CaptiveNetwork` state) without requesting Location access.
+
+---
+
+## Auto Sign-In for AIS WiFi & True WiFi
+
+<p align="center">
+  <img src="docs/images/settings-autologin.png" alt="DNSChanger Auto Sign-In Settings for AIS WiFi and True WiFi" width="760">
+</p>
+
+Click the **gear (`⚙`)** icon at the top-right of the menu bar popover to configure automatic sign-in:
+
+- **AIS WiFi** (`@ AIS SUPER WiFi` / `AISwifi`) — Mobile number & WiFi password (`*388*1#`).
+- **True WiFi** (`@ TRUEWIFI` / `TrueMove H`) — TrueID / mobile & WiFi password (`*871*4#`).
+- **Keychain-only storage** — Passwords are stored encrypted in your macOS Login Keychain (`com.dnschanger.app.captive-login`) and never written to plaintext files.
+- **Safety guards** — Submits at most once per captive portal session (preventing account lockout) and immediately stops with a fallback button if a CAPTCHA challenge is present.
 
 ---
 
