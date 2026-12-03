@@ -1,0 +1,105 @@
+# DNSChanger
+
+A lightweight native macOS menu bar application that automatically switches active network interfaces to **encrypted Cloudflare `1.1.1.1` DNS-over-HTTPS (DoH)** once captive portal login is complete — keeping local DHCP DNS active only while the captive popup needs it.
+
+<p align="center">
+  <img src="docs/images/hero-preview.png" alt="DNSChanger macOS Menu Bar App — Secure 1.1.1.1 DoH and Captive Portal Waiting states" width="760">
+</p>
+
+## Why DNSChanger?
+
+Public Wi-Fi networks (hotels, cafes, airports) require local DHCP DNS during the captive login popup, but keeping the router's DNS afterward lets the local network inspect or hijack every domain you visit. **DNSChanger** automates the entire handoff silently:
+
+- **Automatic Captive Portal Handoff** — On every Wi-Fi switch, new active interface, wake from sleep, or mid-session captive expiry, DNSChanger reverts active interfaces to local DHCP DNS so the captive login page loads cleanly.
+- **True Encrypted DNS (`1.1.1.1` DoH)** — Once `captive.apple.com` confirms internet access and `https://1.1.1.1/dns-query` responds over TLS (IP-SAN, zero bootstrap DNS loop; automatic failover to `1.0.0.1`), DNSChanger routes DNS through a built-in native Swift UDP+TCP DoH proxy on `127.0.0.1:53`.
+- **Optional Disable IPv6** — One-click toggle to disable IPv6 on active interfaces while protected (preventing IPv6 DNS leaks), while preserving and restoring your original `Automatic` / `LinkLocal` IPv6 config during captive portals, pause, quit, or uninstall.
+- **Tiny Top-Right Menu Bar Icon** — Runs silently as an `LSUIElement` agent (no Dock icon), turning into a **green outline** as soon as encrypted `1.1.1.1` DNS is active.
+- **Launch at Login & Zero Repeated Password Prompts** — Uses native `SMAppService` for login startup and a one-time-authorized LaunchDaemon (`dnschangerd`) so subsequent DNS switches happen silently.
+- **Zero Location Services Permission** — Detects Wi-Fi changes via macOS `SCDynamicStore` (`ProfileID`, router, DHCP, and `CaptiveNetwork` state) without requesting Location access.
+
+---
+
+## Menu Bar Icon States
+
+<p align="center">
+  <img src="docs/images/menubar-icons.png" alt="DNSChanger Menu Bar Icon States" width="760">
+</p>
+
+| Icon Appearance | State | Behavior |
+| --- | --- | --- |
+| **Green outline shield** | Secure DNS Active | System DNS routed via local `127.0.0.1:53` encrypted DoH proxy to `1.1.1.1` |
+| **Amber outline shield** | Probing / Captive Waiting | Local DHCP DNS active so captive login popup loads; re-probes until ready |
+| **Monochrome outline shield** | Paused / Setup Needed | Using local DHCP DNS |
+| **Slashed outline shield** | Offline / Error | No active network interface or port 53 conflict (local DHCP preserved) |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    UI["DNSChanger.app\n(Menu Bar UI • LSUIElement)"] <-->|"Unix Socket IPC\n/var/run/dnschangerd.sock"| SM["dnschangerd\n(ProtectionStateMachine + SCDynamicStore)"]
+    SM -->|"127.0.0.1 or DHCP"| SC["macOS SCPreferences\n(DNS + optional IPv6 Off)"]
+    MDNS["macOS mDNSResponder"] -->|"UDP / TCP :53"| PROXY["LocalDNSProxy\n(127.0.0.1:53)"]
+    PROXY -->|"HTTPS POST\napplication/dns-message"| CF["Cloudflare DoH\nhttps://1.1.1.1/dns-query\n(failover: 1.0.0.1)"]
+```
+
+### Fail-Safe DHCP & IPv6 Recovery
+
+DNSChanger never leaves your Mac stranded without DNS:
+- Verifies `127.0.0.1:53` is bound **and** `https://1.1.1.1/dns-query` responds before changing system DNS.
+- Tracks only services it modified (`managed-services.json` / `managed-ipv6.json`) and restores local DHCP DNS + original IPv6 settings on `SIGTERM`/`SIGINT`, explicit Quit, Pause, uninstall, or consecutive DoH health-check failures.
+
+---
+
+## Requirements
+
+- macOS 13 (Ventura) or newer
+- Swift 6 / Xcode Command Line Tools (for building from source)
+
+## Build & Install
+
+```bash
+git clone https://github.com/aorjoa/DNS-Changer.git
+cd DNS-Changer
+
+# Build and install /Applications/DNSChanger.app, then launch it
+./scripts/install.sh
+```
+
+On first launch, click the tiny shield icon in the top-right menu bar and choose **Install Background Helper…** (one-time Touch ID / admin prompt).
+
+Or install both the app and the privileged helper daemon together from the terminal:
+
+```bash
+./scripts/install.sh --with-helper
+```
+
+## Verify Encrypted DNS
+
+1. Confirm the top-right menu bar icon shows a **green outline**.
+2. Inspect active resolvers:
+   ```bash
+   scutil --dns | head -n 20
+   ```
+3. Visit [https://1.1.1.1/help](https://1.1.1.1/help) and verify **Connected to 1.1.1.1 = Yes** and **Using DNS over HTTPS (DoH) = Yes**.
+
+## Development & Tests
+
+```bash
+# Run all unit & integration tests (DNS wire protocol, state machine, captive prober, local UDP/TCP proxy, IPC)
+swift test
+
+# Build signed release bundle into ./build/DNSChanger.app
+./scripts/build-app.sh
+```
+
+## Uninstall
+
+Click **Uninstall Helper…** inside the menu bar popover, or run:
+
+```bash
+./scripts/uninstall.sh
+```
+
+This cleanly unloads `com.dnschanger.daemon`, restores local DHCP DNS and IPv6 settings, and removes `/Applications/DNSChanger.app`, `/Library/LaunchDaemons/com.dnschanger.daemon.plist`, and `/Library/Application Support/DNSChanger`.

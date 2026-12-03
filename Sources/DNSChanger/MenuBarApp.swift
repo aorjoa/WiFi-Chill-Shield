@@ -1,0 +1,108 @@
+import AppKit
+import SwiftUI
+import Combine
+import DNSChangerCore
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var statusItem: NSStatusItem!
+    private var popover: NSPopover!
+    private var cancellables: Set<AnyCancellable> = []
+    private var eventMonitor: Any?
+
+    private let ipcClient = DaemonIPCClient()
+    private let loginItem = LoginItemManager()
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Ensure agent-only menu bar app behavior (no Dock icon)
+        NSApp.setActivationPolicy(.accessory)
+
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let button = statusItem.button {
+            button.action = #selector(togglePopover(_:))
+            button.target = self
+            button.toolTip = "DNSChanger — Secure 1.1.1.1 DoH"
+        }
+
+        let contentView = MenuPopoverView(
+            ipcClient: ipcClient,
+            loginItem: loginItem,
+            onQuit: { [weak self] in
+                self?.quitCleanly()
+            }
+        )
+
+        let pop = NSPopover()
+        pop.contentSize = NSSize(width: 310, height: 340)
+        pop.behavior = .transient
+        pop.animates = true
+        pop.contentViewController = NSHostingController(rootView: contentView)
+        self.popover = pop
+
+        // Reactively update the tiny menu bar icon whenever state or daemon connection changes
+        Publishers.CombineLatest(ipcClient.$status, ipcClient.$isConnected)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] status, connected in
+                self?.updateStatusBarIcon(state: status.state, connected: connected)
+            }
+            .store(in: &cancellables)
+
+        updateStatusBarIcon(state: ipcClient.status.state, connected: ipcClient.isConnected)
+
+        // Enable launch at login automatically on first run from /Applications/DNSChanger.app
+        loginItem.enableByDefaultOnFirstRun()
+
+        // Connect to background helper daemon
+        ipcClient.start()
+
+        // Dismiss popover when clicking outside
+        eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            guard let self, self.popover.isShown else { return }
+            self.popover.performClose(nil)
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let monitor = eventMonitor {
+            NSEvent.removeMonitor(monitor)
+            eventMonitor = nil
+        }
+    }
+
+    private func updateStatusBarIcon(state: ProtectionState, connected: Bool) {
+        guard let button = statusItem.button else { return }
+        let style = MenuBarIconRenderer.visualStyle(for: state, connectedToDaemon: connected)
+        button.image = MenuBarIconRenderer.image(for: style)
+        button.toolTip = connected
+            ? "DNSChanger — \(state.displayTitle)"
+            : "DNSChanger — Helper not connected"
+    }
+
+    @objc private func togglePopover(_ sender: AnyObject?) {
+        guard let button = statusItem.button else { return }
+        if popover.isShown {
+            popover.performClose(sender)
+        } else {
+            ipcClient.refreshHelperInstalledStatus()
+            loginItem.refresh()
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    private func quitCleanly() {
+        popover.performClose(nil)
+        ipcClient.restoreAndPauseBeforeQuit()
+        NSApp.terminate(nil)
+    }
+}
+
+@main
+struct DNSChangerMain {
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.run()
+    }
+}

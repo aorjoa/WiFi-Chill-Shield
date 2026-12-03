@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo "==> Stopping DNSChanger.app..."
+pkill -x DNSChanger 2>/dev/null || true
+
+echo "==> Unloading and removing background helper daemon (requires sudo)..."
+sudo launchctl bootout system/com.dnschanger.daemon 2>/dev/null || true
+sudo rm -f /Library/LaunchDaemons/com.dnschanger.daemon.plist /var/run/dnschangerd.sock
+sudo rm -rf "/Library/Application Support/DNSChanger"
+
+echo "==> Restoring DHCP local DNS on any service pointing to 127.0.0.1..."
+/usr/sbin/networksetup -listallnetworkservices | /usr/bin/tail -n +2 | while IFS= read -r svc; do
+    case "$svc" in
+        \**) continue ;;
+    esac
+    current=$(/usr/sbin/networksetup -getdnsservers "$svc" 2>/dev/null || true)
+    if [[ "$current" == "127.0.0.1" ]]; then
+        echo "    Restoring DHCP DNS on: $svc"
+        sudo /usr/sbin/networksetup -setdnsservers "$svc" Empty || true
+    fi
+done
+
+sudo /usr/bin/dscacheutil -flushcache || true
+sudo /usr/bin/killall -HUP mDNSResponder || true
+
+echo "==> Removing /Applications/DNSChanger.app..."
+rm -rf /Applications/DNSChanger.app
+
+echo "DNSChanger has been completely uninstalled and local DHCP DNS restored."

@@ -1,0 +1,356 @@
+import Foundation
+import DNSChangerCore
+
+enum DaemonLog {
+    static func info(_ message: String) {
+        write(level: "INFO", message: message)
+    }
+
+    static func error(_ message: String) {
+        write(level: "ERROR", message: message)
+    }
+
+    private static func write(level: String, message: String) {
+        let line = "[\(Date().ISO8601Format())] [\(level)] \(message)\n"
+        fputs(line, stderr)
+        fflush(stderr)
+    }
+}
+
+private struct DaemonPersistedConfig: Codable {
+    var userExplicitlyPaused: Bool
+    var disableIPv6: Bool
+
+    init(userExplicitlyPaused: Bool = false, disableIPv6: Bool = false) {
+        self.userExplicitlyPaused = userExplicitlyPaused
+        self.disableIPv6 = disableIPv6
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.userExplicitlyPaused = try container.decodeIfPresent(Bool.self, forKey: .userExplicitlyPaused) ?? false
+        self.disableIPv6 = try container.decodeIfPresent(Bool.self, forKey: .disableIPv6) ?? false
+    }
+}
+
+/// Central orchestrator actor for `dnschangerd`.
+actor DaemonRunner {
+    private var stateMachine: ProtectionStateMachine
+    private let dohClient: CloudflareDoHClient
+    private let proxy: LocalDNSProxy
+    private let prober: AppleCaptivePortalProber
+    private let networkController: SystemNetworkController
+    private let ipcServer: UnixSocketServer
+
+    private var activeTimerTask: Task<Void, Never>?
+    private var telemetryTask: Task<Void, Never>?
+    private var probeGeneration: UInt64 = 0
+    private var lastBroadcastQueries: UInt64 = 0
+    private var currentEndpoint: String = DNSChangerConstants.primaryDoHEndpoint
+
+    init() {
+        let saved = Self.loadConfig()
+        self.stateMachine = ProtectionStateMachine(
+            isEnabled: !saved.userExplicitlyPaused,
+            userExplicitlyPaused: saved.userExplicitlyPaused,
+            disableIPv6: saved.disableIPv6
+        )
+        self.dohClient = CloudflareDoHClient()
+        self.proxy = LocalDNSProxy(port: 53, transport: dohClient)
+        self.prober = AppleCaptivePortalProber()
+        self.networkController = SystemNetworkController()
+        self.ipcServer = UnixSocketServer()
+    }
+
+    func start() async {
+        DaemonLog.info("dnschangerd v\(DNSChangerConstants.daemonVersion) starting…")
+
+        // Ensure any stale 127.0.0.1 DNS or disabled IPv6 left from an unexpected crash/reboot is cleared before probing.
+        networkController.revertToLocalDNS()
+        networkController.restoreIPv6()
+
+        await dohClient.setFailureThresholdHandler { [weak self] in
+            Task { await self?.handleEvent(.healthCheckFailed) }
+        }
+
+        // Start local DoH proxy on 127.0.0.1:53
+        do {
+            try proxy.start()
+            DaemonLog.info("Local DoH proxy bound on 127.0.0.1:\(proxy.boundPort) (UDP + TCP)")
+        } catch {
+            DaemonLog.error("Failed to bind local DNS proxy on port 53: \(error.localizedDescription)")
+            await handleEvent(.proxyBindFailed(error.localizedDescription))
+        }
+
+        // Start Unix socket IPC server
+        do {
+            try ipcServer.start(
+                onClientConnected: { [weak self] reply in
+                    Task {
+                        guard let self else { return }
+                        let status = await self.makeStatus()
+                        reply(.status(status))
+                    }
+                },
+                onCommand: { [weak self] command, reply in
+                    Task {
+                        guard let self else { return }
+                        await self.handleCommand(command, reply: reply)
+                    }
+                }
+            )
+        } catch {
+            DaemonLog.error("Failed to start IPC socket server: \(error.localizedDescription)")
+        }
+
+        // Start SCDynamicStore + IOKit wake monitoring
+        networkController.startMonitoring(
+            onNetworkChange: { [weak self] snapshot in
+                Task { await self?.handleEvent(.networkSnapshotUpdated(snapshot)) }
+            },
+            onSystemWake: { [weak self] in
+                Task { await self?.handleEvent(.systemWoke) }
+            }
+        )
+
+        // Periodic lightweight telemetry push for connected menu bar UI when query counter advances
+        telemetryTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                await self?.broadcastTelemetryIfNeeded()
+            }
+        }
+    }
+
+    func shutdownAndRestore() {
+        DaemonLog.info("Shutting down dnschangerd and restoring DHCP local DNS…")
+        activeTimerTask?.cancel()
+        activeTimerTask = nil
+        telemetryTask?.cancel()
+        telemetryTask = nil
+        networkController.stopMonitoring()
+        networkController.revertToLocalDNS()
+        networkController.restoreIPv6()
+        networkController.flushSystemDNSCache()
+        proxy.stop()
+        ipcServer.stop()
+        DaemonLog.info("Clean shutdown complete.")
+    }
+
+    // MARK: - Event & Command Handling
+
+    private func handleCommand(_ command: DaemonCommand, reply: @escaping @Sendable (DaemonMessage) -> Void) async {
+        switch command {
+        case .getStatus:
+            reply(.status(makeStatus()))
+
+        case .setEnabled(let enabled):
+            DaemonLog.info("Received setEnabled(\(enabled))")
+            await handleEvent(.setEnabled(enabled))
+            Self.saveConfig(DaemonPersistedConfig(
+                userExplicitlyPaused: stateMachine.userExplicitlyPaused,
+                disableIPv6: stateMachine.disableIPv6
+            ))
+            reply(.status(makeStatus()))
+
+        case .setDisableIPv6(let disabled):
+            DaemonLog.info("Received setDisableIPv6(\(disabled))")
+            await handleEvent(.setDisableIPv6(disabled))
+            Self.saveConfig(DaemonPersistedConfig(
+                userExplicitlyPaused: stateMachine.userExplicitlyPaused,
+                disableIPv6: stateMachine.disableIPv6
+            ))
+            let refreshed = networkController.currentSnapshot()
+            _ = stateMachine.handle(.networkSnapshotUpdated(refreshed))
+            broadcastStatus()
+            reply(.status(makeStatus()))
+
+        case .forceReprobe:
+            DaemonLog.info("Received forceReprobe")
+            let latest = networkController.currentSnapshot()
+            _ = stateMachine.handle(.networkSnapshotUpdated(latest))
+            await handleEvent(.forceReprobe)
+            reply(.status(makeStatus()))
+
+        case .restoreAndPauseForQuit:
+            DaemonLog.info("Received restoreAndPauseForQuit")
+            await handleEvent(.restoreAndPauseForQuit)
+            reply(.ack(ok: true, message: "Local DHCP DNS restored"))
+
+        case .resumeFromAppLaunch:
+            DaemonLog.info("Received resumeFromAppLaunch")
+            let latest = networkController.currentSnapshot()
+            _ = stateMachine.handle(.networkSnapshotUpdated(latest))
+            await handleEvent(.resumeFromAppLaunch)
+            reply(.status(makeStatus()))
+        }
+    }
+
+    private func handleEvent(_ event: ProtectionEvent) async {
+        let previousState = stateMachine.state
+        let actions = stateMachine.handle(event)
+        if stateMachine.state != previousState {
+            DaemonLog.info("State transition: \(previousState.displayTitle) -> \(stateMachine.state.displayTitle)")
+        }
+        await execute(actions)
+        broadcastStatus()
+    }
+
+    private func execute(_ actions: [ProtectionAction]) async {
+        for action in actions {
+            switch action {
+            case .cancelTimers:
+                activeTimerTask?.cancel()
+                activeTimerTask = nil
+                probeGeneration &+= 1
+
+            case .revertToLocalDNS:
+                networkController.revertToLocalDNS()
+
+            case .applySecureDNS:
+                guard proxy.isRunning else {
+                    DaemonLog.error("Refusing to set 127.0.0.1 DNS because local proxy is not running")
+                    await handleEvent(.proxyBindFailed("Local DNS proxy on port 53 is not running"))
+                    return
+                }
+                networkController.applySecureDNS()
+
+            case .applyIPv6Disabled:
+                networkController.applyIPv6Disabled()
+
+            case .restoreIPv6:
+                networkController.restoreIPv6()
+
+            case .resetDoHConnections:
+                await dohClient.resetConnections()
+
+            case .flushSystemDNSCache:
+                networkController.flushSystemDNSCache()
+
+            case .runCaptiveProbe:
+                let generation = probeGeneration
+                let captiveState = stateMachine.lastSnapshot.captiveState
+                Task { [weak self] in
+                    guard let self else { return }
+                    let result = await self.prober.probe(captiveState: captiveState)
+                    await self.deliverCaptiveProbeResult(result, generation: generation)
+                }
+
+            case .scheduleCaptiveReprobe(let seconds):
+                let generation = probeGeneration
+                activeTimerTask?.cancel()
+                activeTimerTask = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                    guard !Task.isCancelled else { return }
+                    await self?.runScheduledCaptiveProbe(generation: generation)
+                }
+
+            case .runDoHVerification:
+                let generation = probeGeneration
+                Task { [weak self] in
+                    guard let self else { return }
+                    do {
+                        let endpoint = try await self.dohClient.verifyConnectivity()
+                        await self.deliverDoHVerification(success: true, endpoint: endpoint, error: nil, generation: generation)
+                    } catch {
+                        await self.deliverDoHVerification(success: false, endpoint: nil, error: error.localizedDescription, generation: generation)
+                    }
+                }
+
+            case .scheduleHealthCheck(let seconds):
+                let generation = probeGeneration
+                activeTimerTask?.cancel()
+                activeTimerTask = Task { [weak self] in
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                        guard !Task.isCancelled else { return }
+                        await self?.runHealthCheck(generation: generation)
+                    }
+                }
+            }
+        }
+    }
+
+    private func deliverCaptiveProbeResult(_ result: CaptiveProbeResult, generation: UInt64) async {
+        guard generation == probeGeneration else { return }
+        await handleEvent(.captiveProbeCompleted(result))
+    }
+
+    private func runScheduledCaptiveProbe(generation: UInt64) async {
+        guard generation == probeGeneration else { return }
+        let snapshot = networkController.currentSnapshot()
+        let result = await prober.probe(captiveState: snapshot.captiveState)
+        guard generation == probeGeneration else { return }
+        await handleEvent(.captiveProbeCompleted(result))
+    }
+
+    private func deliverDoHVerification(success: Bool, endpoint: String?, error: String?, generation: UInt64) async {
+        guard generation == probeGeneration else { return }
+        if let endpoint {
+            currentEndpoint = endpoint
+        }
+        await handleEvent(.dohVerifyCompleted(success: success, errorMessage: error))
+    }
+
+    private func runHealthCheck(generation: UInt64) async {
+        guard generation == probeGeneration, stateMachine.state == .secureDNSActive else { return }
+        do {
+            let endpoint = try await dohClient.verifyConnectivity()
+            currentEndpoint = endpoint
+        } catch {
+            DaemonLog.error("Periodic DoH health check failed: \(error.localizedDescription)")
+            guard generation == probeGeneration else { return }
+            await handleEvent(.healthCheckFailed)
+        }
+    }
+
+    private func makeStatus() -> DaemonStatus {
+        let stats = proxy.stats
+        return DaemonStatus(
+            state: stateMachine.state,
+            isEnabled: stateMachine.isEnabled,
+            disableIPv6: stateMachine.disableIPv6,
+            primaryInterface: stateMachine.lastSnapshot.primaryInterface,
+            activeServices: stateMachine.lastSnapshot.activeServices,
+            dohEndpoint: stats.lastEndpoint ?? currentEndpoint,
+            queriesForwarded: stats.queriesForwarded,
+            lastLatencyMs: stats.lastLatencyMs,
+            captivePortalURL: stateMachine.captivePortalURL,
+            lastError: stateMachine.lastError,
+            updatedAt: Date(),
+            daemonVersion: DNSChangerConstants.daemonVersion
+        )
+    }
+
+    private func broadcastStatus() {
+        let status = makeStatus()
+        lastBroadcastQueries = status.queriesForwarded
+        ipcServer.broadcast(.status(status))
+    }
+
+    private func broadcastTelemetryIfNeeded() {
+        guard ipcServer.connectedClientCount > 0 else { return }
+        let stats = proxy.stats
+        if stats.queriesForwarded != lastBroadcastQueries {
+            broadcastStatus()
+        }
+    }
+
+    // MARK: - Config Persistence
+
+    private static func loadConfig() -> DaemonPersistedConfig {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: DNSChangerConstants.configPath)),
+              let config = try? JSONDecoder().decode(DaemonPersistedConfig.self, from: data) else {
+            return DaemonPersistedConfig(userExplicitlyPaused: false)
+        }
+        return config
+    }
+
+    private static func saveConfig(_ config: DaemonPersistedConfig) {
+        let dirURL = URL(fileURLWithPath: DNSChangerConstants.supportDirectory, isDirectory: true)
+        try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(config) {
+            try? data.write(to: URL(fileURLWithPath: DNSChangerConstants.configPath), options: .atomic)
+        }
+    }
+}
