@@ -9,8 +9,15 @@ final class CaptiveAutoLoginStore: ObservableObject {
     @Published private(set) var hasSavedPassword: [CaptiveProvider: Bool] = [:]
 
     private let defaultsKeyPrefix = "com.dnschanger.captive."
+    private let userDefaults: UserDefaults
+    private let passwordStore: any PasswordStoring
 
-    init() {
+    init(
+        userDefaults: UserDefaults = .standard,
+        passwordStore: any PasswordStoring = KeychainPasswordStore()
+    ) {
+        self.userDefaults = userDefaults
+        self.passwordStore = passwordStore
         reload()
     }
 
@@ -19,14 +26,14 @@ final class CaptiveAutoLoginStore: ObservableObject {
         var loadedPasswordFlags: [CaptiveProvider: Bool] = [:]
 
         for provider in CaptiveProvider.allCases {
-            let enabled = UserDefaults.standard.bool(forKey: enabledKey(for: provider))
-            let username = UserDefaults.standard.string(forKey: usernameKey(for: provider)) ?? ""
+            let enabled = userDefaults.bool(forKey: enabledKey(for: provider))
+            let username = userDefaults.string(forKey: usernameKey(for: provider)) ?? ""
             loadedSettings[provider] = CaptiveProviderSettings(
                 provider: provider,
                 isEnabled: enabled,
                 username: username
             )
-            let pwd = KeychainStore.loadPassword(for: provider) ?? ""
+            let pwd = passwordStore.loadPassword(for: provider) ?? ""
             loadedPasswordFlags[provider] = !pwd.isEmpty
         }
 
@@ -49,7 +56,7 @@ final class CaptiveAutoLoginStore: ObservableObject {
     }
 
     func password(for provider: CaptiveProvider) -> String {
-        KeychainStore.loadPassword(for: provider) ?? ""
+        passwordStore.loadPassword(for: provider) ?? ""
     }
 
     /// Returns `(username, password)` if the provider is enabled and has non-empty credentials.
@@ -57,7 +64,7 @@ final class CaptiveAutoLoginStore: ObservableObject {
         let cfg = setting(for: provider)
         let trimmedUser = cfg.username.trimmingCharacters(in: .whitespacesAndNewlines)
         guard cfg.isEnabled, !trimmedUser.isEmpty else { return nil }
-        guard let pwd = KeychainStore.loadPassword(for: provider), !pwd.isEmpty else { return nil }
+        guard let pwd = passwordStore.loadPassword(for: provider), !pwd.isEmpty else { return nil }
         return (trimmedUser, pwd)
     }
 
@@ -68,9 +75,9 @@ final class CaptiveAutoLoginStore: ObservableObject {
         password: String
     ) throws {
         let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        UserDefaults.standard.set(isEnabled, forKey: enabledKey(for: provider))
-        UserDefaults.standard.set(trimmedUser, forKey: usernameKey(for: provider))
-        try KeychainStore.savePassword(password, for: provider)
+        userDefaults.set(isEnabled, forKey: enabledKey(for: provider))
+        userDefaults.set(trimmedUser, forKey: usernameKey(for: provider))
+        try passwordStore.savePassword(password, for: provider)
 
         settings[provider] = CaptiveProviderSettings(
             provider: provider,
@@ -81,9 +88,9 @@ final class CaptiveAutoLoginStore: ObservableObject {
     }
 
     func clear(provider: CaptiveProvider) {
-        UserDefaults.standard.set(false, forKey: enabledKey(for: provider))
-        UserDefaults.standard.removeObject(forKey: usernameKey(for: provider))
-        KeychainStore.deletePassword(for: provider)
+        userDefaults.set(false, forKey: enabledKey(for: provider))
+        userDefaults.removeObject(forKey: usernameKey(for: provider))
+        passwordStore.deletePassword(for: provider)
 
         settings[provider] = CaptiveProviderSettings(provider: provider, isEnabled: false, username: "")
         hasSavedPassword[provider] = false

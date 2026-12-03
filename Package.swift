@@ -12,6 +12,10 @@ let package = Package(
             name: "DNSChangerCore",
             targets: ["DNSChangerCore"]
         ),
+        .library(
+            name: "DNSChangerApp",
+            targets: ["DNSChangerApp"]
+        ),
         .executable(
             name: "dnschangerd",
             targets: ["dnschangerd"]
@@ -26,6 +30,18 @@ let package = Package(
             name: "DNSChangerCore",
             path: "Sources/DNSChangerCore"
         ),
+        .target(
+            name: "DNSChangerApp",
+            dependencies: ["DNSChangerCore"],
+            path: "Sources/DNSChangerApp",
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+                .linkedFramework("SwiftUI"),
+                .linkedFramework("ServiceManagement"),
+                .linkedFramework("WebKit"),
+                .linkedFramework("Security")
+            ]
+        ),
         .executableTarget(
             name: "dnschangerd",
             dependencies: ["DNSChangerCore"],
@@ -37,20 +53,17 @@ let package = Package(
         ),
         .executableTarget(
             name: "DNSChanger",
-            dependencies: ["DNSChangerCore"],
-            path: "Sources/DNSChanger",
-            linkerSettings: [
-                .linkedFramework("AppKit"),
-                .linkedFramework("SwiftUI"),
-                .linkedFramework("ServiceManagement"),
-                .linkedFramework("WebKit"),
-                .linkedFramework("Security")
-            ]
+            dependencies: ["DNSChangerApp"],
+            path: "Sources/DNSChanger"
         ),
         .testTarget(
             name: "DNSChangerTests",
-            dependencies: ["DNSChangerCore"],
-            path: "Tests/DNSChangerTests"
+            dependencies: ["DNSChangerCore", "DNSChangerApp"],
+            path: "Tests/DNSChangerTests",
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+                .linkedFramework("WebKit")
+            ]
         )
     ]
 )

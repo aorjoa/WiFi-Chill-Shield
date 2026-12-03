@@ -16,13 +16,43 @@ enum KeychainError: Error, LocalizedError {
     }
 }
 
+protocol PasswordStoring: Sendable {
+    func savePassword(_ password: String, for provider: CaptiveProvider) throws
+    func loadPassword(for provider: CaptiveProvider) -> String?
+    func deletePassword(for provider: CaptiveProvider)
+}
+
+struct KeychainPasswordStore: PasswordStoring {
+    let serviceName: String
+
+    init(serviceName: String = KeychainStore.defaultServiceName) {
+        self.serviceName = serviceName
+    }
+
+    func savePassword(_ password: String, for provider: CaptiveProvider) throws {
+        try KeychainStore.savePassword(password, for: provider, serviceName: serviceName)
+    }
+
+    func loadPassword(for provider: CaptiveProvider) -> String? {
+        KeychainStore.loadPassword(for: provider, serviceName: serviceName)
+    }
+
+    func deletePassword(for provider: CaptiveProvider) {
+        KeychainStore.deletePassword(for: provider, serviceName: serviceName)
+    }
+}
+
 /// Stores captive portal passwords securely in the user's macOS Login Keychain.
 enum KeychainStore {
-    private static let serviceName = "com.dnschanger.app.captive-login"
+    static let defaultServiceName = "com.dnschanger.app.captive-login"
 
-    static func savePassword(_ password: String, for provider: CaptiveProvider) throws {
+    static func savePassword(
+        _ password: String,
+        for provider: CaptiveProvider,
+        serviceName: String = defaultServiceName
+    ) throws {
         if password.isEmpty {
-            deletePassword(for: provider)
+            deletePassword(for: provider, serviceName: serviceName)
             return
         }
 
@@ -60,7 +90,10 @@ enum KeychainStore {
         throw KeychainError.unexpectedStatus(updateStatus)
     }
 
-    static func loadPassword(for provider: CaptiveProvider) -> String? {
+    static func loadPassword(
+        for provider: CaptiveProvider,
+        serviceName: String = defaultServiceName
+    ) -> String? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
@@ -77,7 +110,10 @@ enum KeychainStore {
         return String(data: data, encoding: .utf8)
     }
 
-    static func deletePassword(for provider: CaptiveProvider) {
+    static func deletePassword(
+        for provider: CaptiveProvider,
+        serviceName: String = defaultServiceName
+    ) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,

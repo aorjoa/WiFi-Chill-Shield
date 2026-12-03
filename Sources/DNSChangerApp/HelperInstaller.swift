@@ -45,25 +45,15 @@ enum HelperInstaller {
         return nil
     }
 
-    static func installHelper() throws {
-        guard let sourceBinary = locateBundledDaemonBinary() else {
-            throw HelperInstallerError.daemonBinaryNotFound
-        }
-
-        let plistContent = launchDaemonPlistXML()
-        let tempPlist = FileManager.default.temporaryDirectory
-            .appendingPathComponent("com.dnschanger.daemon.\(UUID().uuidString).plist")
-        try plistContent.write(to: tempPlist, atomically: true, encoding: .utf8)
-        defer { try? FileManager.default.removeItem(at: tempPlist) }
-
-        let srcBin = shellQuoted(sourceBinary.path)
+    static func installShellScript(sourceBinaryPath: String, sourcePlistPath: String) -> String {
+        let srcBin = shellQuoted(sourceBinaryPath)
         let dstDir = shellQuoted(DNSChangerConstants.supportDirectory)
         let dstBin = shellQuoted(DNSChangerConstants.daemonInstallPath)
-        let srcPlist = shellQuoted(tempPlist.path)
+        let srcPlist = shellQuoted(sourcePlistPath)
         let dstPlist = shellQuoted(DNSChangerConstants.launchDaemonPlistPath)
         let label = shellQuoted(DNSChangerConstants.daemonLabel)
 
-        let shellScript = """
+        return """
         #!/bin/bash
         set -euo pipefail
         /bin/mkdir -p \(dstDir)
@@ -77,18 +67,15 @@ enum HelperInstaller {
         /bin/launchctl bootstrap system \(dstPlist)
         /bin/launchctl kickstart -k system/\(label)
         """
-
-        try runWithAdminPrivileges(shellScript)
     }
 
-    static func uninstallHelper() throws {
+    static func uninstallShellScript() -> String {
         let dstDir = shellQuoted(DNSChangerConstants.supportDirectory)
         let dstPlist = shellQuoted(DNSChangerConstants.launchDaemonPlistPath)
         let label = shellQuoted(DNSChangerConstants.daemonLabel)
         let sock = shellQuoted(DNSChangerConstants.socketPath)
 
-        // Bootout daemon (triggers SIGTERM -> DNS + IPv6 restore), and defensively restore any 127.0.0.1 DNS.
-        let shellScript = """
+        return """
         #!/bin/bash
         set -euo pipefail
         /bin/launchctl bootout system/\(label) 2>/dev/null || true
@@ -107,7 +94,26 @@ enum HelperInstaller {
         /usr/bin/dscacheutil -flushcache || true
         /usr/bin/killall -HUP mDNSResponder || true
         """
+    }
 
+    static func installHelper() throws {
+        guard let sourceBinary = locateBundledDaemonBinary() else {
+            throw HelperInstallerError.daemonBinaryNotFound
+        }
+
+        let plistContent = launchDaemonPlistXML()
+        let tempPlist = FileManager.default.temporaryDirectory
+            .appendingPathComponent("com.dnschanger.daemon.\(UUID().uuidString).plist")
+        try plistContent.write(to: tempPlist, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: tempPlist) }
+
+        let shellScript = installShellScript(sourceBinaryPath: sourceBinary.path, sourcePlistPath: tempPlist.path)
+        try runWithAdminPrivileges(shellScript)
+    }
+
+    static func uninstallHelper() throws {
+        // Bootout daemon (triggers SIGTERM -> DNS + IPv6 restore), and defensively restore any 127.0.0.1 DNS.
+        let shellScript = uninstallShellScript()
         try runWithAdminPrivileges(shellScript)
     }
 

@@ -115,9 +115,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-@main
-struct DNSChangerMain {
-    static func main() {
+public enum DNSChangerAppLauncher {
+    @MainActor
+    public static func run() {
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
