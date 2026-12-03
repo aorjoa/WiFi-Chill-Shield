@@ -179,10 +179,7 @@ struct MenuPopoverView: View {
 
     private var controlsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Toggle(isOn: Binding(
-                get: { ipcClient.status.isEnabled },
-                set: { ipcClient.setEnabled($0) }
-            )) {
+            HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Auto-Protect with 1.1.1.1 DoH")
                         .font(.subheadline.weight(.medium))
@@ -190,13 +187,16 @@ struct MenuPopoverView: View {
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 }
+                Spacer(minLength: 8)
+                Toggle("", isOn: Binding(
+                    get: { ipcClient.status.isEnabled },
+                    set: { ipcClient.setEnabled($0) }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
             }
-            .toggleStyle(.switch)
 
-            Toggle(isOn: Binding(
-                get: { ipcClient.status.disableIPv6 },
-                set: { ipcClient.setDisableIPv6($0) }
-            )) {
+            HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Disable IPv6")
                         .font(.subheadline.weight(.medium))
@@ -204,8 +204,14 @@ struct MenuPopoverView: View {
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 }
+                Spacer(minLength: 8)
+                Toggle("", isOn: Binding(
+                    get: { ipcClient.status.disableIPv6 },
+                    set: { ipcClient.setDisableIPv6($0) }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
             }
-            .toggleStyle(.switch)
 
             if ipcClient.status.state == .captivePortalWaiting {
                 captiveAutoLoginBanner
@@ -364,12 +370,17 @@ struct MenuPopoverView: View {
 
     private var preferencesSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Toggle("Launch at Login", isOn: Binding(
-                get: { loginItem.isEnabled },
-                set: { loginItem.setEnabled($0) }
-            ))
-            .font(.subheadline)
-            .toggleStyle(.switch)
+            HStack(alignment: .center, spacing: 8) {
+                Text("Launch at Login")
+                    .font(.subheadline)
+                Spacer(minLength: 8)
+                Toggle("", isOn: Binding(
+                    get: { loginItem.isEnabled },
+                    set: { loginItem.setEnabled($0) }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+            }
 
             if loginItem.requiresSystemSettingsApproval {
                 Text("Approve DNSChanger in System Settings → Login Items.")

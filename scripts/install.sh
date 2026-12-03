@@ -8,6 +8,7 @@ APP_DEST="/Applications/DNSChanger.app"
 
 echo "==> Installing $APP_DEST..."
 pkill -x DNSChanger 2>/dev/null || true
+sleep 0.5
 rm -rf "$APP_DEST"
 cp -R "$ROOT_DIR/build/DNSChanger.app" "$APP_DEST"
 
