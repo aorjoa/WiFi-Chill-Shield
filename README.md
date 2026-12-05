@@ -78,8 +78,8 @@ WiFi Chill Shield never leaves your Mac stranded without DNS:
 ## Build & Install
 
 ```bash
-git clone https://github.com/aorjoa/DNS-Changer.git
-cd DNS-Changer
+git clone https://github.com/aorjoa/WiFi-Chill-Shield.git
+cd WiFi-Chill-Shield
 
 # Build and install "/Applications/WiFi Chill Shield.app", then launch it
 ./scripts/install.sh
