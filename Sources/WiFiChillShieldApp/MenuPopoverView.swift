@@ -298,7 +298,10 @@ struct MenuPopoverView: View {
                     .fixedSize(horizontal: false, vertical: true)
                 if autoLoginStore.hasAnyConfiguredEnabledProvider {
                     Button {
-                        autoLoginManager.retryNow(portalURLString: ipcClient.status.captivePortalURL)
+                        autoLoginManager.retryNow(
+                            portalURLString: ipcClient.status.captivePortalURL,
+                            primaryInterface: ipcClient.status.primaryInterface
+                        )
                     } label: {
                         Label("Retry Auto Sign-In", systemImage: "arrow.triangle.2.circlepath")
                             .font(.caption)

@@ -1,5 +1,6 @@
 import Foundation
 import SystemConfiguration
+import SystemConfiguration.CaptiveNetwork
 import IOKit
 import IOKit.pwr_mgt
 import WiFiChillShieldCore
@@ -241,6 +242,14 @@ final class SystemNetworkController: @unchecked Sendable {
     func flushSystemDNSCache() {
         runUtility("/usr/bin/dscacheutil", arguments: ["-flushcache"])
         runUtility("/usr/bin/killall", arguments: ["-HUP", "mDNSResponder"])
+    }
+
+    /// Notifies macOS CaptiveNetwork (via the official `CNMarkPortalOnline` API) that an interface
+    /// has completed captive authentication and now passes `captive.apple.com` verification,
+    /// releasing the interface from macOS Captive Isolation immediately.
+    func markPortalOnline(interface bsdName: String) {
+        let ok = CNMarkPortalOnline(bsdName as CFString)
+        DaemonLog.info("CNMarkPortalOnline(\(bsdName)) -> \(ok)")
     }
 
     // MARK: - Private: Dynamic Store & Power Notifications

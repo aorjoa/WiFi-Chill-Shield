@@ -259,4 +259,33 @@ final class CaptiveAutoLoginAppTests: XCTestCase {
         let didSubmit = try await wv.evaluateJavaScript("Boolean(window.__didSubmit)") as? Bool
         XCTAssertEqual(didSubmit, false, "Auto-login must never submit when a CAPTCHA is detected")
     }
+
+    func testWebViewClicksConfirmOnAISConfirmLoginPageAndSkipsCancel() async throws {
+        let html = """
+        <!doctype html>
+        <html>
+        <head><title>AIS SUPER WiFi</title></head>
+        <body>
+          <p>บัญชีของคุณกำลังใช้งานอยู่ ต้องการยืนยันเข้าสู่ระบบหรือไม่</p>
+          <button id="cancelBtn" onclick="window.__clicked = 'cancel'">ยกเลิก</button>
+          <button id="confirmBtn" onclick="window.__clicked = 'confirm'">ยืนยัน</button>
+        </body>
+        </html>
+        """
+
+        let confirmURL = URL(string: "https://wifi.ais.co.th/confirmlogin?l=th")!
+        XCTAssertTrue(CaptivePortalMatcher.isConfirmationPage(url: confirmURL))
+
+        let wv = makeTestWebView()
+        let loader = TestWebViewLoader()
+        try await loader.loadHTML(html, baseURL: confirmURL, in: wv)
+
+        let raw = try await wv.evaluateJavaScript(CaptiveLoginScriptBuilder.confirmContinuationScript) as? String
+        let data = try XCTUnwrap(raw?.data(using: .utf8))
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(obj["status"] as? String, CaptiveLoginScriptResult.submitted.rawValue)
+
+        let clicked = try await wv.evaluateJavaScript("window.__clicked") as? String
+        XCTAssertEqual(clicked, "confirm")
+    }
 }

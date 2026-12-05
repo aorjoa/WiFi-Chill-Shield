@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import WiFiChillShieldCore
 
 enum DaemonLog {
@@ -39,6 +40,7 @@ actor DaemonRunner {
     private let dohClient: CloudflareDoHClient
     private let proxy: LocalDNSProxy
     private let prober: AppleCaptivePortalProber
+    private let interfaceRegistry: ScopedInterfaceRegistry
     private let networkController: SystemNetworkController
     private let ipcServer: UnixSocketServer
 
@@ -58,6 +60,7 @@ actor DaemonRunner {
         self.dohClient = CloudflareDoHClient()
         self.proxy = LocalDNSProxy(port: 53, transport: dohClient)
         self.prober = AppleCaptivePortalProber()
+        self.interfaceRegistry = ScopedInterfaceRegistry()
         self.networkController = SystemNetworkController()
         self.ipcServer = UnixSocketServer()
     }
@@ -68,6 +71,7 @@ actor DaemonRunner {
         // Ensure any stale 127.0.0.1 DNS or disabled IPv6 left from an unexpected crash/reboot is cleared before probing.
         networkController.revertToLocalDNS()
         networkController.restoreIPv6()
+        interfaceRegistry.start()
 
         await dohClient.setFailureThresholdHandler { [weak self] in
             Task { await self?.handleEvent(.healthCheckFailed) }
@@ -129,6 +133,7 @@ actor DaemonRunner {
         telemetryTask?.cancel()
         telemetryTask = nil
         networkController.stopMonitoring()
+        interfaceRegistry.stop()
         networkController.revertToLocalDNS()
         networkController.restoreIPv6()
         networkController.flushSystemDNSCache()
@@ -229,11 +234,12 @@ actor DaemonRunner {
 
             case .runCaptiveProbe:
                 let generation = probeGeneration
-                let captiveState = stateMachine.lastSnapshot.captiveState
+                let snapshot = stateMachine.lastSnapshot
+                let targetIface = probeInterface(for: snapshot)
                 Task { [weak self] in
                     guard let self else { return }
-                    let result = await self.prober.probe(captiveState: captiveState)
-                    await self.deliverCaptiveProbeResult(result, generation: generation)
+                    let result = await self.prober.probe(captiveState: snapshot.captiveState, interface: targetIface)
+                    await self.deliverCaptiveProbeResult(result, snapshot: snapshot, generation: generation)
                 }
 
             case .scheduleCaptiveReprobe(let seconds):
@@ -271,17 +277,37 @@ actor DaemonRunner {
         }
     }
 
-    private func deliverCaptiveProbeResult(_ result: CaptiveProbeResult, generation: UInt64) async {
+    private func probeInterface(for snapshot: NetworkSnapshot) -> NWInterface? {
+        let wifiBSD = snapshot.activeServices.first(where: \.isWiFi)?.bsdInterface
+        let preferredBSD = wifiBSD ?? snapshot.primaryInterface
+        return interfaceRegistry.interface(named: preferredBSD) ?? interfaceRegistry.anyWiFiInterface()
+    }
+
+    private func deliverCaptiveProbeResult(
+        _ result: CaptiveProbeResult,
+        snapshot: NetworkSnapshot,
+        generation: UInt64
+    ) async {
         guard generation == probeGeneration else { return }
+        if result == .clear, snapshot.captiveState.indicatesCaptivePortal {
+            // Scoped HTTP probe confirmed `captive.apple.com` returned 200 Success while macOS still
+            // held the interface in Captive Isolation: officially mark the portal online so all apps
+            // and 1.1.1.1 DoH gain unscoped routing immediately.
+            let bsd = snapshot.activeServices.first(where: \.isWiFi)?.bsdInterface ?? snapshot.primaryInterface ?? "en0"
+            networkController.markPortalOnline(interface: bsd)
+            // Brief settle pause so macOS applies the online route before DoH verification runs
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard generation == probeGeneration else { return }
+        }
         await handleEvent(.captiveProbeCompleted(result))
     }
 
     private func runScheduledCaptiveProbe(generation: UInt64) async {
         guard generation == probeGeneration else { return }
         let snapshot = networkController.currentSnapshot()
-        let result = await prober.probe(captiveState: snapshot.captiveState)
-        guard generation == probeGeneration else { return }
-        await handleEvent(.captiveProbeCompleted(result))
+        let targetIface = probeInterface(for: snapshot)
+        let result = await prober.probe(captiveState: snapshot.captiveState, interface: targetIface)
+        await deliverCaptiveProbeResult(result, snapshot: snapshot, generation: generation)
     }
 
     private func deliverDoHVerification(success: Bool, endpoint: String?, error: String?, generation: UInt64) async {

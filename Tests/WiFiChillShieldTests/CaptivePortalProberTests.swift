@@ -43,10 +43,24 @@ final class CaptivePortalProberTests: XCTestCase {
         super.tearDown()
     }
 
-    func testWaitingOnUIReturnsCaptiveImmediately() async {
+    func testWaitingOnUIFallsBackToCaptiveWhenHTTPBlocked() async {
+        MockCaptiveURLProtocol.handler = { _ in
+            throw URLError(.notConnectedToInternet)
+        }
         let prober = makeProber()
         let result = await prober.probe(captiveState: CaptiveNetworkState(stage: "Captive", waitingOnUI: true))
         XCTAssertEqual(result, .captiveDetected(redirectURL: nil))
+    }
+
+    func testAppleSuccessClearsEvenIfWaitingOnUILags() async {
+        MockCaptiveURLProtocol.handler = { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            let body = Data("<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>".utf8)
+            return (response, body)
+        }
+        let prober = makeProber()
+        let result = await prober.probe(captiveState: CaptiveNetworkState(stage: "Captive", waitingOnUI: true))
+        XCTAssertEqual(result, .clear)
     }
 
     func testAppleSuccessBodyReturnsClear() async {
@@ -97,5 +111,22 @@ final class CaptivePortalProberTests: XCTestCase {
         } else {
             XCTFail("Expected .unreachable, got \(result)")
         }
+    }
+
+    func testRawHTTPParserDetectsSuccessRedirectAndPortalHTML() {
+        let successRaw = Data("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>".utf8)
+        XCTAssertEqual(AppleCaptivePortalProber.parseRawHTTPResponse(successRaw), .clear)
+
+        let redirectRaw = Data("HTTP/1.1 302 Found\r\nLocation: https://wifi.ais.co.th/\r\nConnection: close\r\n\r\n".utf8)
+        XCTAssertEqual(
+            AppleCaptivePortalProber.parseRawHTTPResponse(redirectRaw),
+            .captiveDetected(redirectURL: "https://wifi.ais.co.th/")
+        )
+
+        let portalRaw = Data("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body>AIS SUPER WiFi Login</body></html>".utf8)
+        XCTAssertEqual(
+            AppleCaptivePortalProber.parseRawHTTPResponse(portalRaw),
+            .captiveDetected(redirectURL: nil)
+        )
     }
 }

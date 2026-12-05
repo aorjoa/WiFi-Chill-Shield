@@ -1,5 +1,6 @@
 import Foundation
 import WebKit
+import Network
 import WiFiChillShieldCore
 
 enum CaptiveAutoLoginUIStatus: Equatable {
@@ -33,30 +34,76 @@ private struct PortalSubmitPayload: Decodable {
     let detail: String?
 }
 
+private enum AutoLoginLog {
+    private static let logURL: URL = {
+        let dir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/WiFiChillShield", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("autologin.log")
+    }()
+
+    static func write(_ message: String) {
+        let line = "[\(Date().ISO8601Format())] \(message)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        let fm = FileManager.default
+        if let attrs = try? fm.attributesOfItem(atPath: logURL.path),
+           let size = attrs[.size] as? UInt64, size > 262_144 {
+            try? fm.removeItem(at: logURL)
+        }
+        if fm.fileExists(atPath: logURL.path),
+           let handle = try? FileHandle(forWritingTo: logURL) {
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data)
+            try? handle.close()
+        } else {
+            try? data.write(to: logURL, options: .atomic)
+        }
+    }
+}
+
 /// Runs silent background WebKit auto-sign-in for AIS WiFi and True WiFi whenever
 /// `wifichillshieldd` detects a captive portal (`.captivePortalWaiting`).
+/// Routes WebKit traffic through an ephemeral `ScopedHTTPProxy` bound to the active Wi-Fi
+/// interface (`en0`) so requests succeed even while macOS isolates unscoped traffic during
+/// Captive Network Assistant (`-1009`).
 @MainActor
 final class CaptiveAutoLoginManager: NSObject, ObservableObject, WKNavigationDelegate {
     @Published private(set) var uiStatus: CaptiveAutoLoginUIStatus = .idle
 
     private let store: CaptiveAutoLoginStore
+    private let interfaceRegistry = ScopedInterfaceRegistry()
     private let onTriggerReprobe: () -> Void
 
     private var attemptTracker = CaptiveAutoLoginAttemptTracker()
+    private var scopedProxy: ScopedHTTPProxy?
     private var webView: WKWebView?
+    private var launchTask: Task<Void, Never>?
     private var timeoutTask: Task<Void, Never>?
     private var inspectTask: Task<Void, Never>?
     private var didSubmitInCurrentRun = false
+    private var didConfirmInCurrentRun = false
     private var activeProvider: CaptiveProvider?
     private var inspectionAttempts = 0
+    private var transientRetryCount = 0
+    private var lastPortalURLString: String?
+    private var lastPrimaryInterface: String?
+
+    private let maxTransientRetries = 3
 
     init(store: CaptiveAutoLoginStore, onTriggerReprobe: @escaping () -> Void) {
         self.store = store
         self.onTriggerReprobe = onTriggerReprobe
         super.init()
+        interfaceRegistry.start()
     }
 
     func observeDaemonStatus(_ status: DaemonStatus) {
+        // Always prefer the Wi-Fi interface (e.g. en0) for captive portals even when USB/LAN is also active
+        lastPrimaryInterface = status.activeServices.first(where: \.isWiFi)?.bsdInterface ?? status.primaryInterface
+        if let url = status.captivePortalURL, !url.isEmpty {
+            lastPortalURLString = url
+        }
+
         switch status.state {
         case .captivePortalWaiting:
             guard store.hasAnyConfiguredEnabledProvider else {
@@ -67,7 +114,11 @@ final class CaptiveAutoLoginManager: NSObject, ObservableObject, WKNavigationDel
                 return
             }
             if attemptTracker.shouldAttempt(for: status.state) {
-                startAutoLogin(portalURLString: status.captivePortalURL)
+                transientRetryCount = 0
+                startAutoLogin(
+                    portalURLString: status.captivePortalURL,
+                    primaryInterface: lastPrimaryInterface
+                )
             }
 
         case .secureDNSActive:
@@ -75,6 +126,7 @@ final class CaptiveAutoLoginManager: NSObject, ObservableObject, WKNavigationDel
             attemptTracker.observeNonCaptiveState(status.state)
             tearDownWebView()
             if let completedProvider, didSubmitInCurrentRun {
+                AutoLoginLog.write("Auto sign-in succeeded for \(completedProvider.displayName); 1.1.1.1 DoH active")
                 uiStatus = .succeeded(completedProvider)
                 didSubmitInCurrentRun = false
                 activeProvider = nil
@@ -89,6 +141,7 @@ final class CaptiveAutoLoginManager: NSObject, ObservableObject, WKNavigationDel
             tearDownWebView()
             didSubmitInCurrentRun = false
             activeProvider = nil
+            transientRetryCount = 0
             uiStatus = .idle
 
         case .probingLocalDNS, .verifyingDoH, .error:
@@ -96,28 +149,77 @@ final class CaptiveAutoLoginManager: NSObject, ObservableObject, WKNavigationDel
         }
     }
 
-    func retryNow(portalURLString: String?) {
+    func retryNow(portalURLString: String?, primaryInterface: String? = nil) {
         guard store.hasAnyConfiguredEnabledProvider else {
             uiStatus = .needsManualAction(provider: nil, reason: "Enable AIS WiFi or True WiFi in Settings first.")
             return
         }
+        let iface = primaryInterface ?? lastPrimaryInterface
+        lastPrimaryInterface = iface
+        transientRetryCount = 0
         attemptTracker.resetForManualRetry()
         _ = attemptTracker.shouldAttempt(for: .captivePortalWaiting)
-        startAutoLogin(portalURLString: portalURLString)
+        startAutoLogin(portalURLString: portalURLString, primaryInterface: iface)
     }
 
     // MARK: - Private WebKit Flow
 
-    private func startAutoLogin(portalURLString: String?) {
+    private func startAutoLogin(portalURLString: String?, primaryInterface: String?) {
         tearDownWebView()
         didSubmitInCurrentRun = false
+        didConfirmInCurrentRun = false
         activeProvider = nil
         inspectionAttempts = 0
+        lastPortalURLString = portalURLString
         uiStatus = .checkingPortal
 
+        let targetURL = portalURLString.flatMap(URL.init(string:))
+            ?? URL(string: WiFiChillShieldConstants.captiveProbeURL)!
+
+        launchTask = Task { [weak self] in
+            guard let self else { return }
+            await self.launchScopedWebView(targetURL: targetURL, primaryInterface: primaryInterface)
+        }
+    }
+
+    private func launchScopedWebView(targetURL: URL, primaryInterface: String?) async {
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
+        let dataStore = WKWebsiteDataStore.nonPersistent()
+        config.websiteDataStore = dataStore
         config.defaultWebpagePreferences.allowsContentJavaScript = true
+
+        var proxyPortDescription = "none"
+        if #available(macOS 14.0, *) {
+            let nwIface = interfaceRegistry.interface(named: primaryInterface)
+                ?? interfaceRegistry.anyWiFiInterface()
+            let proxy = ScopedHTTPProxy(
+                targetInterface: nwIface,
+                fallbackInterfaceType: nwIface == nil ? .wifi : nil
+            )
+            do {
+                let port = try await proxy.start()
+                if Task.isCancelled {
+                    proxy.stop()
+                    return
+                }
+                if let nwPort = NWEndpoint.Port(rawValue: port) {
+                    let endpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: nwPort)
+                    dataStore.proxyConfigurations = [ProxyConfiguration(httpCONNECTProxy: endpoint)]
+                    self.scopedProxy = proxy
+                    proxyPortDescription = "127.0.0.1:\(port) -> \(nwIface?.name ?? "wifi")"
+                } else {
+                    proxy.stop()
+                }
+            } catch {
+                AutoLoginLog.write("Scoped proxy failed to start (falling back to direct WebKit): \(error.localizedDescription)")
+            }
+        }
+
+        guard !Task.isCancelled else { return }
+
+        AutoLoginLog.write(
+            "Starting auto-login (attempt \(transientRetryCount + 1)/\(maxTransientRetries + 1), proxy: \(proxyPortDescription), url: \(targetURL.absoluteString))"
+        )
 
         // Give the off-screen WebView realistic dimensions so responsive form visibility checks pass.
         let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1024, height: 768), configuration: config)
@@ -125,18 +227,17 @@ final class CaptiveAutoLoginManager: NSObject, ObservableObject, WKNavigationDel
         wv.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
         self.webView = wv
 
-        let targetURL = portalURLString.flatMap(URL.init(string:))
-            ?? URL(string: WiFiChillShieldConstants.captiveProbeURL)!
         var request = URLRequest(url: targetURL)
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        request.timeoutInterval = 12.0
+        request.timeoutInterval = 14.0
         wv.load(request)
 
         timeoutTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            try? await Task.sleep(nanoseconds: 18_000_000_000)
             guard !Task.isCancelled, let self else { return }
             if !self.didSubmitInCurrentRun {
                 let provider = self.activeProvider
+                AutoLoginLog.write("Auto-login timed out waiting for login form (last URL: \(self.webView?.url?.absoluteString ?? "nil"))")
                 self.tearDownWebView()
                 self.uiStatus = .needsManualAction(
                     provider: provider,
@@ -147,6 +248,8 @@ final class CaptiveAutoLoginManager: NSObject, ObservableObject, WKNavigationDel
     }
 
     private func tearDownWebView() {
+        launchTask?.cancel()
+        launchTask = nil
         timeoutTask?.cancel()
         timeoutTask = nil
         inspectTask?.cancel()
@@ -154,6 +257,8 @@ final class CaptiveAutoLoginManager: NSObject, ObservableObject, WKNavigationDel
         webView?.navigationDelegate = nil
         webView?.stopLoading()
         webView = nil
+        scopedProxy?.stop()
+        scopedProxy = nil
     }
 
     // MARK: - WKNavigationDelegate
@@ -182,12 +287,44 @@ final class CaptiveAutoLoginManager: NSObject, ObservableObject, WKNavigationDel
     }
 
     private func handleNavigationError(_ error: Error) {
+        let nsError = error as NSError
+        AutoLoginLog.write("Navigation error (domain: \(nsError.domain), code: \(nsError.code)): \(error.localizedDescription)")
+
         guard !didSubmitInCurrentRun else {
             // Post-submit navigation sometimes redirects to an unreachable page right as internet unlocks;
             // trigger an immediate captive probe instead of failing.
             onTriggerReprobe()
             return
         }
+
+        // Retry transient load errors (e.g. DHCP still settling when joining Wi-Fi) without burning
+        // the single-submission guard, since no credentials were sent.
+        let transientCodes: Set<Int> = [
+            NSURLErrorNotConnectedToInternet,
+            NSURLErrorTimedOut,
+            NSURLErrorCannotFindHost,
+            NSURLErrorCannotConnectToHost,
+            NSURLErrorNetworkConnectionLost,
+            NSURLErrorDNSLookupFailed
+        ]
+        if nsError.domain == NSURLErrorDomain,
+           transientCodes.contains(nsError.code),
+           transientRetryCount < maxTransientRetries {
+            transientRetryCount += 1
+            let delaySeconds = UInt64(transientRetryCount + 1)
+            AutoLoginLog.write("Transient load error \(nsError.code); retrying in \(delaySeconds)s...")
+            tearDownWebView()
+            uiStatus = .checkingPortal
+            launchTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: delaySeconds * 1_000_000_000)
+                guard !Task.isCancelled, let self else { return }
+                let url = self.lastPortalURLString.flatMap(URL.init(string:))
+                    ?? URL(string: WiFiChillShieldConstants.captiveProbeURL)!
+                await self.launchScopedWebView(targetURL: url, primaryInterface: self.lastPrimaryInterface)
+            }
+            return
+        }
+
         let provider = activeProvider
         tearDownWebView()
         uiStatus = .needsManualAction(
@@ -197,13 +334,41 @@ final class CaptiveAutoLoginManager: NSObject, ObservableObject, WKNavigationDel
     }
 
     private func handlePageFinishedLoading() {
-        guard webView != nil else { return }
+        guard let wv = webView else { return }
         if didSubmitInCurrentRun {
-            // Login form finished submitting/navigating: tell daemon to re-probe captive.apple.com now.
+            let loadedURL = wv.url
+            AutoLoginLog.write("Post-submit page finished loading (\(loadedURL?.absoluteString ?? "nil"))")
+
+            // Handle 2-step confirmation page (e.g. AIS WiFi `https://wifi.ais.co.th/confirmlogin?l=th`)
+            if CaptivePortalMatcher.isConfirmationPage(url: loadedURL), !didConfirmInCurrentRun {
+                didConfirmInCurrentRun = true
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    await self?.submitConfirmationStep()
+                }
+                return
+            }
+
             onTriggerReprobe()
             return
         }
-        scheduleInspection(delayNs: 450_000_000)
+        scheduleInspection(delayNs: 500_000_000)
+    }
+
+    private func submitConfirmationStep() async {
+        guard let wv = webView else { return }
+        do {
+            let raw = try await wv.evaluateJavaScript(CaptiveLoginScriptBuilder.confirmContinuationScript)
+            if let str = raw as? String,
+               let data = str.data(using: .utf8),
+               let res = try? JSONDecoder().decode(PortalSubmitPayload.self, from: data) {
+                AutoLoginLog.write("Confirmation step result: \(res.status) (\(res.detail ?? ""))")
+            }
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            onTriggerReprobe()
+        } catch {
+            AutoLoginLog.write("Confirmation step JS error: \(error.localizedDescription)")
+        }
     }
 
     private func scheduleInspection(delayNs: UInt64) {
@@ -227,16 +392,29 @@ final class CaptiveAutoLoginManager: NSObject, ObservableObject, WKNavigationDel
             }
 
             let currentURL = URL(string: info.url) ?? wv.url
+            if let host = currentURL?.host?.lowercased(),
+               host == "captive.apple.com",
+               (info.title.localizedCaseInsensitiveContains("Success") || info.bodySnippet.localizedCaseInsensitiveContains("Success")) {
+                AutoLoginLog.write("Captive probe already returned Success over scoped proxy; triggering immediate daemon reprobe")
+                tearDownWebView()
+                onTriggerReprobe()
+                return
+            }
+
             let matchedProvider = CaptivePortalMatcher.match(
                 url: currentURL,
                 pageTitle: info.title,
                 bodySnippet: info.bodySnippet
             )
 
-            // If a JS redirect or SPA is still mounting the login form, poll briefly up to 4 times.
-            if (matchedProvider == nil || !info.hasPasswordField) && inspectionAttempts < 4 {
+            AutoLoginLog.write(
+                "Inspected page (#\(inspectionAttempts + 1)): url=\(currentURL?.absoluteString ?? "nil"), title=\"\(info.title)\", hasPassword=\(info.hasPasswordField), hasCaptcha=\(info.hasCaptcha), matched=\(matchedProvider?.displayName ?? "none")"
+            )
+
+            // If a JS redirect or SPA is still mounting the login form, poll briefly up to 6 times.
+            if (matchedProvider == nil || !info.hasPasswordField) && inspectionAttempts < 6 {
                 inspectionAttempts += 1
-                scheduleInspection(delayNs: 700_000_000)
+                scheduleInspection(delayNs: 800_000_000)
                 return
             }
 
@@ -258,6 +436,7 @@ final class CaptiveAutoLoginManager: NSObject, ObservableObject, WKNavigationDel
             }
 
             if info.hasCaptcha {
+                AutoLoginLog.write("Aborting auto-login for \(provider.displayName): CAPTCHA detected")
                 tearDownWebView()
                 uiStatus = .needsManualAction(
                     provider: provider,
@@ -284,19 +463,26 @@ final class CaptiveAutoLoginManager: NSObject, ObservableObject, WKNavigationDel
                 return
             }
 
+            AutoLoginLog.write("Submit result for \(provider.displayName): \(submitResult.status) (\(submitResult.detail ?? ""))")
+
             switch CaptiveLoginScriptResult(rawValue: submitResult.status) {
             case .submitted:
                 didSubmitInCurrentRun = true
                 uiStatus = .submitted(provider)
                 timeoutTask?.cancel()
                 timeoutTask = Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    for delayNs in [1_500_000_000 as UInt64, 3_000_000_000, 4_000_000_000, 5_000_000_000] {
+                        try? await Task.sleep(nanoseconds: delayNs)
+                        guard !Task.isCancelled, let self else { return }
+                        if case .submitted = self.uiStatus {
+                            self.onTriggerReprobe()
+                        } else {
+                            return
+                        }
+                    }
                     guard !Task.isCancelled, let self else { return }
-                    self.onTriggerReprobe()
-
-                    try? await Task.sleep(nanoseconds: 9_000_000_000)
-                    guard !Task.isCancelled else { return }
                     if case .submitted(let p) = self.uiStatus {
+                        AutoLoginLog.write("Post-submit verification timed out for \(p.displayName)")
                         self.tearDownWebView()
                         self.uiStatus = .needsManualAction(
                             provider: p,
@@ -321,6 +507,7 @@ final class CaptiveAutoLoginManager: NSObject, ObservableObject, WKNavigationDel
             }
         } catch {
             let provider = activeProvider
+            AutoLoginLog.write("JS evaluation error: \(error.localizedDescription)")
             tearDownWebView()
             uiStatus = .needsManualAction(
                 provider: provider,

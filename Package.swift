@@ -28,7 +28,10 @@ let package = Package(
     targets: [
         .target(
             name: "WiFiChillShieldCore",
-            path: "Sources/WiFiChillShieldCore"
+            path: "Sources/WiFiChillShieldCore",
+            linkerSettings: [
+                .linkedFramework("Network")
+            ]
         ),
         .target(
             name: "WiFiChillShieldApp",
@@ -48,7 +51,8 @@ let package = Package(
             path: "Sources/wifichillshieldd",
             linkerSettings: [
                 .linkedFramework("SystemConfiguration"),
-                .linkedFramework("IOKit")
+                .linkedFramework("IOKit"),
+                .linkedFramework("Network")
             ]
         ),
         .executableTarget(

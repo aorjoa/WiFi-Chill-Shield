@@ -65,7 +65,10 @@ public enum CaptivePortalMatcher {
     private static let aisHostKeywords = [
         "ais.co.th",
         "ais.th",
-        "aiswifi"
+        "aiswifi",
+        "ais-wifi",
+        "superwifi",
+        "aisnetwork"
     ]
 
     private static let trueHostKeywords = [
@@ -80,7 +83,8 @@ public enum CaptivePortalMatcher {
         "ais super wifi",
         "ais wifi",
         "aiswifi",
-        "ais smart login"
+        "ais smart login",
+        "เอไอเอส"
     ]
 
     private static let trueContentKeywords = [
@@ -124,6 +128,14 @@ public enum CaptivePortalMatcher {
 
         return nil
     }
+
+    /// Detects 2-step captive confirmation pages such as AIS WiFi's `/confirmlogin?l=th`
+    /// shown when replacing an existing active hotspot session.
+    public static func isConfirmationPage(url: URL?) -> Bool {
+        guard let url else { return false }
+        let path = url.path.lowercased()
+        return path.contains("confirmlogin") || path.contains("confirm_login") || path.contains("confirm-login")
+    }
 }
 
 public enum CaptiveLoginScriptResult: String, Codable, Equatable, Sendable {
@@ -144,13 +156,20 @@ public enum CaptiveLoginScriptBuilder {
     /// Returns a JSON string with `{ url, title, bodySnippet, hasPasswordField, hasCaptcha }`.
     public static let inspectionScript: String = """
     (() => {
-      const bodyText = (document.body && document.body.innerText) ? document.body.innerText.slice(0, 1200) : "";
-      const hasPasswordField = !!document.querySelector('input[type="password"]');
-      const hasCaptcha = !!(
-        document.querySelector('iframe[src*="recaptcha" i], iframe[src*="hcaptcha" i], iframe[src*="turnstile" i]') ||
-        document.querySelector('.g-recaptcha, .h-captcha, .cf-turnstile, [data-sitekey]') ||
-        document.querySelector('input[name*="captcha" i], input[id*="captcha" i], img[src*="captcha" i], img[id*="captcha" i]')
-      );
+      const docs = [document];
+      for (const frame of Array.from(document.querySelectorAll('iframe'))) {
+        try {
+          if (frame.contentDocument) docs.push(frame.contentDocument);
+        } catch (e) {}
+      }
+      const bodyParts = docs.map(d => (d.body && d.body.innerText) ? d.body.innerText.slice(0, 800) : "");
+      const bodyText = bodyParts.join("\\n").slice(0, 1500);
+      const hasPasswordField = docs.some(d => !!d.querySelector('input[type="password"]'));
+      const hasCaptcha = docs.some(d => !!(
+        d.querySelector('iframe[src*="recaptcha" i], iframe[src*="hcaptcha" i], iframe[src*="turnstile" i]') ||
+        d.querySelector('.g-recaptcha, .h-captcha, .cf-turnstile, [data-sitekey]') ||
+        d.querySelector('input[name*="captcha" i], input[id*="captcha" i], img[src*="captcha" i], img[id*="captcha" i]')
+      ));
       return JSON.stringify({
         url: window.location.href || "",
         title: document.title || "",
@@ -192,30 +211,47 @@ public enum CaptiveLoginScriptBuilder {
         (() => {
           const payload = \(safeJSONLiteral);
 
+          const docs = [document];
+          for (const frame of Array.from(document.querySelectorAll('iframe'))) {
+            try {
+              if (frame.contentDocument) docs.push(frame.contentDocument);
+            } catch (e) {}
+          }
+
           const isVisible = (el) => {
             if (!el) return false;
-            const style = window.getComputedStyle(el);
+            const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+            const style = win.getComputedStyle(el);
             if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
             const rect = el.getBoundingClientRect();
             return rect.width > 0 && rect.height > 0;
           };
 
-          const hasCaptcha = !!(
-            document.querySelector('iframe[src*="recaptcha" i], iframe[src*="hcaptcha" i], iframe[src*="turnstile" i]') ||
-            document.querySelector('.g-recaptcha, .h-captcha, .cf-turnstile, [data-sitekey]') ||
-            document.querySelector('input[name*="captcha" i], input[id*="captcha" i], img[src*="captcha" i], img[id*="captcha" i]')
-          );
+          const hasCaptcha = docs.some(d => !!(
+            d.querySelector('iframe[src*="recaptcha" i], iframe[src*="hcaptcha" i], iframe[src*="turnstile" i]') ||
+            d.querySelector('.g-recaptcha, .h-captcha, .cf-turnstile, [data-sitekey]') ||
+            d.querySelector('input[name*="captcha" i], input[id*="captcha" i], img[src*="captcha" i], img[id*="captcha" i]')
+          ));
           if (hasCaptcha) {
             return JSON.stringify({ status: "captcha_detected", detail: "CAPTCHA challenge detected" });
           }
 
-          const passwordInputs = Array.from(document.querySelectorAll('input[type="password"]'));
-          const passField = passwordInputs.find(isVisible) || passwordInputs[0];
+          let targetDoc = document;
+          let passField = null;
+          for (const d of docs) {
+            const passwordInputs = Array.from(d.querySelectorAll('input[type="password"]'));
+            const candidate = passwordInputs.find(isVisible) || passwordInputs[0];
+            if (candidate) {
+              targetDoc = d;
+              passField = candidate;
+              break;
+            }
+          }
           if (!passField) {
             return JSON.stringify({ status: "form_not_found", detail: "Password input not found" });
           }
 
-          const container = passField.form || document;
+          const container = passField.form || targetDoc;
           const userSelectors = [
             'input[name*="user" i]',
             'input[name*="mobile" i]',
@@ -244,7 +280,7 @@ public enum CaptiveLoginScriptBuilder {
           }
           if (!userField) {
             for (const sel of userSelectors) {
-              const candidates = Array.from(document.querySelectorAll(sel))
+              const candidates = Array.from(targetDoc.querySelectorAll(sel))
                 .filter(el => el !== passField && !el.disabled && !el.readOnly && el.type !== "hidden");
               const visible = candidates.find(isVisible);
               if (visible) {
@@ -258,9 +294,10 @@ public enum CaptiveLoginScriptBuilder {
           }
 
           const setNativeValue = (el, val) => {
+            const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
             const proto = Object.getPrototypeOf(el);
             const desc = Object.getOwnPropertyDescriptor(proto, "value")
-              || Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+              || Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value");
             if (desc && desc.set) {
               desc.set.call(el, val);
             } else {
@@ -276,13 +313,12 @@ public enum CaptiveLoginScriptBuilder {
           passField.focus();
           setNativeValue(passField, payload.password);
 
-          // Check any visible terms/agreement checkbox in the same form
-          if (passField.form) {
-            const checkboxes = Array.from(passField.form.querySelectorAll('input[type="checkbox"]'));
-            for (const cb of checkboxes) {
-              if (!cb.checked && !cb.disabled) {
-                cb.click();
-              }
+          // Check any visible terms/agreement checkbox in the same form or container
+          const checkboxRoot = passField.form || targetDoc;
+          const checkboxes = Array.from(checkboxRoot.querySelectorAll('input[type="checkbox"]'));
+          for (const cb of checkboxes) {
+            if (!cb.checked && !cb.disabled) {
+              cb.click();
             }
           }
 
@@ -307,11 +343,11 @@ public enum CaptiveLoginScriptBuilder {
 
           if (!submitEl) {
             const labelRegex = /(log\\s*in|sign\\s*in|connect|submit|ok|เข้าสู่ระบบ|เชื่อมต่อ|ตกลง|ยืนยัน)/i;
-            const clickable = Array.from(container.querySelectorAll('button, input[type="button"], a[role="button"]'));
+            const clickable = Array.from(container.querySelectorAll('button, input[type="button"], a[role="button"], a'));
             submitEl = clickable.find(el => {
               if (el.disabled || !isVisible(el)) return false;
               const txt = (el.innerText || el.value || "").trim();
-              return labelRegex.test(txt);
+              return txt.length > 0 && txt.length <= 40 && labelRegex.test(txt);
             }) || null;
           }
 
@@ -333,6 +369,49 @@ public enum CaptiveLoginScriptBuilder {
         })();
         """
     }
+
+    /// Clicks the positive confirmation control on a 2-step portal confirmation page
+    /// (e.g. `https://wifi.ais.co.th/confirmlogin?l=th`), explicitly avoiding cancel/back controls.
+    public static let confirmContinuationScript: String = """
+    (() => {
+      const isVisible = (el) => {
+        if (!el) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      };
+
+      const cancelRegex = /(cancel|back|no|close|logout|ยกเลิก|กลับ|ไม่|ออก)/i;
+      const confirmRegex = /(confirm|continue|ok|yes|proceed|log\\s*in|sign\\s*in|accept|ตกลง|ยืนยัน|เข้าสู่ระบบ|ดำเนินการต่อ|เชื่อมต่อ)/i;
+
+      const candidates = Array.from(document.querySelectorAll('button, input[type="submit"], input[type="button"], a[role="button"], a'));
+      const positive = candidates.find(el => {
+        if (el.disabled || !isVisible(el)) return false;
+        const text = (el.innerText || el.value || el.getAttribute("aria-label") || "").trim();
+        const idName = ((el.id || "") + " " + (el.name || "")).trim();
+        if (cancelRegex.test(text) || cancelRegex.test(idName)) return false;
+        return confirmRegex.test(text) || confirmRegex.test(idName) || el.type === "submit";
+      });
+
+      if (positive) {
+        positive.click();
+        return JSON.stringify({ status: "submitted", detail: "Clicked confirmation control" });
+      }
+
+      const form = document.querySelector('form');
+      if (form) {
+        if (typeof form.requestSubmit === "function") {
+          form.requestSubmit();
+        } else {
+          form.submit();
+        }
+        return JSON.stringify({ status: "submitted", detail: "Submitted confirmation form" });
+      }
+
+      return JSON.stringify({ status: "form_not_found", detail: "Confirmation button not found" });
+    })();
+    """
 }
 
 /// Prevents repeated automatic credential submissions (and potential account lockouts)
