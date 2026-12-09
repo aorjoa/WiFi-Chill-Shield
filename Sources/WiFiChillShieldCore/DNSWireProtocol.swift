@@ -95,6 +95,144 @@ public enum DNSWireProtocol {
         return data
     }
 
+    public struct QuestionKey: Sendable, Hashable {
+        public let qname: String
+        public let qtype: UInt16
+        public let qclass: UInt16
+        public let recursionDesired: Bool
+
+        public init(qname: String, qtype: UInt16, qclass: UInt16, recursionDesired: Bool) {
+            self.qname = qname
+            self.qtype = qtype
+            self.qclass = qclass
+            self.recursionDesired = recursionDesired
+        }
+    }
+
+    /// Extracts a normalized cache/coalescing key for standard single-question DNS queries.
+    /// Returns `nil` for non-standard opcodes, multi-question packets, responses, or malformed packets.
+    public static func extractQuestionKey(from packet: Data) -> QuestionKey? {
+        guard let header = parseHeader(packet),
+              !header.isResponse,
+              (header.flags & 0x7800) == 0, // Standard QUERY opcode
+              header.questionCount == 1 else {
+            return nil
+        }
+
+        return packet.withUnsafeBytes { raw -> QuestionKey? in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            var offset = headerLength
+            var labels: [String] = []
+            var guardSteps = 0
+
+            while offset < bytes.count {
+                guardSteps += 1
+                if guardSteps > 128 { return nil }
+                let len = Int(bytes[offset])
+                if len == 0 {
+                    offset += 1
+                    break
+                }
+                // Questions in a single-question query shouldn't use compression pointers, reject to stay safe
+                if (len & 0xC0) != 0 { return nil }
+                guard offset + 1 + len <= bytes.count else { return nil }
+                let slice = UnsafeBufferPointer(start: bytes.baseAddress?.advanced(by: offset + 1), count: len)
+                if let label = String(bytes: slice, encoding: .utf8) ?? String(bytes: slice, encoding: .ascii) {
+                    labels.append(label.lowercased())
+                } else {
+                    return nil
+                }
+                offset += 1 + len
+            }
+
+            guard offset + 4 <= bytes.count else { return nil }
+            let qtype = (UInt16(bytes[offset]) << 8) | UInt16(bytes[offset + 1])
+            let qclass = (UInt16(bytes[offset + 2]) << 8) | UInt16(bytes[offset + 3])
+            return QuestionKey(
+                qname: labels.joined(separator: "."),
+                qtype: qtype,
+                qclass: qclass,
+                recursionDesired: header.recursionDesired
+            )
+        }
+    }
+
+    /// Extracts the minimum cacheable TTL (in seconds) from a valid non-truncated NOERROR/NXDOMAIN DNS response.
+    /// Returns `nil` when the response should not be cached (e.g., SERVFAIL, truncated, or unparseable).
+    public static func extractCacheTTL(from response: Data, minTTL: UInt32 = 5, maxTTL: UInt32 = 300) -> TimeInterval? {
+        guard let header = parseHeader(response),
+              header.isResponse,
+              (header.flags & 0x0200) == 0, // Not truncated (TC == 0)
+              header.rcode == 0 || header.rcode == 3 else { // NOERROR or NXDOMAIN
+            return nil
+        }
+
+        guard let questionEnd = findQuestionSectionEnd(in: response, count: Int(header.questionCount)) else {
+            return nil
+        }
+
+        let rrCount = Int(header.answerCount) + Int(header.authorityCount)
+        guard rrCount > 0 else {
+            // Valid NOERROR/NXDOMAIN with no answer/authority RRs: cache very briefly (15s) to stop floods
+            return TimeInterval(min(15, maxTTL))
+        }
+
+        return response.withUnsafeBytes { raw -> TimeInterval? in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            var offset = questionEnd
+            var smallestTTL: UInt32?
+
+            for _ in 0..<rrCount {
+                guard let nextOffset = skipDomainName(in: bytes, from: offset) else { return nil }
+                offset = nextOffset
+                // TYPE (2) + CLASS (2) + TTL (4) + RDLENGTH (2) = 10 bytes
+                guard offset + 10 <= bytes.count else { return nil }
+                let rrType = (UInt16(bytes[offset]) << 8) | UInt16(bytes[offset + 1])
+                let ttl = (UInt32(bytes[offset + 4]) << 24)
+                    | (UInt32(bytes[offset + 5]) << 16)
+                    | (UInt32(bytes[offset + 6]) << 8)
+                    | UInt32(bytes[offset + 7])
+                let rdLen = Int((UInt16(bytes[offset + 8]) << 8) | UInt16(bytes[offset + 9]))
+                offset += 10
+                guard offset + rdLen <= bytes.count else { return nil }
+                offset += rdLen
+
+                // Skip EDNS0 OPT pseudo-records (type 41)
+                if rrType == 41 { continue }
+                if let current = smallestTTL {
+                    smallestTTL = min(current, ttl)
+                } else {
+                    smallestTTL = ttl
+                }
+            }
+
+            guard let foundTTL = smallestTTL, foundTTL > 0 else { return nil }
+            let clamped = max(minTTL, min(foundTTL, maxTTL))
+            return TimeInterval(clamped)
+        }
+    }
+
+    private static func skipDomainName(in bytes: UnsafeBufferPointer<UInt8>, from start: Int) -> Int? {
+        var offset = start
+        var guardSteps = 0
+        while offset < bytes.count {
+            guardSteps += 1
+            if guardSteps > 128 { return nil }
+            let len = bytes[offset]
+            if len == 0 {
+                return offset + 1
+            } else if (len & 0xC0) == 0xC0 {
+                guard offset + 1 < bytes.count else { return nil }
+                return offset + 2
+            } else if (len & 0xC0) != 0 {
+                return nil
+            } else {
+                offset += 1 + Int(len)
+            }
+        }
+        return nil
+    }
+
     private static func appendUInt16(_ value: UInt16, to data: inout Data) {
         data.append(UInt8((value >> 8) & 0xFF))
         data.append(UInt8(value & 0xFF))

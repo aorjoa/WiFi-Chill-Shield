@@ -14,7 +14,7 @@ public enum WiFiChillShieldConstants {
     public static let managedIPv6Path = "/Library/Application Support/WiFiChillShield/managed-ipv6.json"
     public static let configPath = "/Library/Application Support/WiFiChillShield/config.json"
     public static let logPath = "/var/log/wifichillshieldd.log"
-    public static let daemonVersion = "1.5.0"
+    public static let daemonVersion = "1.5.1"
     public static let primaryDoHEndpoint = "https://1.1.1.1/dns-query"
     public static let secondaryDoHEndpoint = "https://1.0.0.1/dns-query"
     public static let captiveProbeURL = "http://captive.apple.com/hotspot-detect.html"

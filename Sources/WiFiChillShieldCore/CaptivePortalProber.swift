@@ -30,6 +30,11 @@ private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unche
 /// 2. Ephemeral non-redirecting `URLSession` HTTP GET to `http://captive.apple.com/hotspot-detect.html`
 /// 3. Fallback interpretation of macOS `CaptiveNetwork` state (`WaitingOnUI` / `Stage`)
 public final class AppleCaptivePortalProber: CaptiveProbing, @unchecked Sendable {
+    private static let scopedProbeQueue = DispatchQueue(
+        label: "com.wifichillshield.scoped-captive-probe",
+        qos: .utility
+    )
+
     public let probeURL: URL
     public let timeout: TimeInterval
     private let sessionConfigurationFactory: @Sendable () -> URLSessionConfiguration
@@ -145,7 +150,7 @@ public final class AppleCaptivePortalProber: CaptiveProbing, @unchecked Sendable
             params.requiredInterface = interface
         }
 
-        let queue = DispatchQueue(label: "com.wifichillshield.scoped-captive-probe")
+        let queue = Self.scopedProbeQueue
         let conn = NWConnection(host: NWEndpoint.Host(host), port: port, using: params)
 
         let rawRequest = Data(

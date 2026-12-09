@@ -38,6 +38,7 @@ public struct ProtectionStateMachine: Sendable {
     public private(set) var lastNetworkFingerprint: String?
     public private(set) var captivePortalURL: String?
     public private(set) var lastError: String?
+    private var captiveRetryCount: Int = 0
 
     public let captiveReprobeInterval: TimeInterval
     public let unreachableRetryInterval: TimeInterval
@@ -51,7 +52,7 @@ public struct ProtectionStateMachine: Sendable {
         captiveReprobeInterval: TimeInterval = 2.0,
         unreachableRetryInterval: TimeInterval = 3.0,
         dohRetryInterval: TimeInterval = 5.0,
-        healthCheckInterval: TimeInterval = 30.0
+        healthCheckInterval: TimeInterval = 60.0
     ) {
         self.isEnabled = isEnabled
         self.userExplicitlyPaused = userExplicitlyPaused
@@ -168,6 +169,7 @@ public struct ProtectionStateMachine: Sendable {
             // Same network fingerprint: inspect macOS CaptiveNetwork transitions
             if snapshot.captiveState.indicatesCaptivePortal {
                 if state == .secureDNSActive || state == .verifyingDoH {
+                    captiveRetryCount = 0
                     state = .captivePortalWaiting
                     return [
                         .cancelTimers,
@@ -183,6 +185,7 @@ public struct ProtectionStateMachine: Sendable {
 
             // CaptiveNetwork WaitingOnUI just cleared: probe immediately!
             if previousCaptiveWaiting && !snapshot.captiveState.indicatesCaptivePortal && state == .captivePortalWaiting {
+                captiveRetryCount = 0
                 state = .probingLocalDNS
                 return [.cancelTimers, .runCaptiveProbe]
             }
@@ -218,13 +221,15 @@ public struct ProtectionStateMachine: Sendable {
                 if let redirectURL, !redirectURL.isEmpty {
                     captivePortalURL = redirectURL
                 }
+                let delay = nextBackoffInterval(base: captiveReprobeInterval)
                 state = .captivePortalWaiting
-                return [.cancelTimers, .scheduleCaptiveReprobe(seconds: captiveReprobeInterval)]
+                return [.cancelTimers, .scheduleCaptiveReprobe(seconds: delay)]
 
             case .unreachable(let reason):
                 lastError = reason
+                let delay = nextBackoffInterval(base: unreachableRetryInterval)
                 state = .captivePortalWaiting
-                return [.cancelTimers, .scheduleCaptiveReprobe(seconds: unreachableRetryInterval)]
+                return [.cancelTimers, .scheduleCaptiveReprobe(seconds: delay)]
             }
 
         case .dohVerifyCompleted(let success, let errorMessage):
@@ -237,6 +242,7 @@ public struct ProtectionStateMachine: Sendable {
             if success {
                 lastError = nil
                 captivePortalURL = nil
+                captiveRetryCount = 0
                 state = .secureDNSActive
                 var actions: [ProtectionAction] = [.cancelTimers, .applySecureDNS]
                 if disableIPv6 {
@@ -247,12 +253,13 @@ public struct ProtectionStateMachine: Sendable {
                 return actions
             } else {
                 lastError = errorMessage ?? "Unable to reach 1.1.1.1 DoH"
+                let delay = nextBackoffInterval(base: dohRetryInterval)
                 state = .captivePortalWaiting
-                // Stay on local DHCP DNS so internet isn't disrupted; retry shortly
+                // Stay on local DHCP DNS so internet isn't disrupted; retry with gentle backoff
                 return [
                     .cancelTimers,
                     .revertToLocalDNS,
-                    .scheduleCaptiveReprobe(seconds: dohRetryInterval)
+                    .scheduleCaptiveReprobe(seconds: delay)
                 ]
             }
 
@@ -263,12 +270,22 @@ public struct ProtectionStateMachine: Sendable {
         }
     }
 
+    private mutating func nextBackoffInterval(base: TimeInterval) -> TimeInterval {
+        // Gentle backoff when parked on an unauthenticated hotspot: 1x, 1.5x, 2.5x, 4x, 6x (capped at 15s)
+        let multipliers: [Double] = [1.0, 1.5, 2.5, 4.0, 6.0]
+        let idx = min(captiveRetryCount, multipliers.count - 1)
+        captiveRetryCount += 1
+        return min(base * multipliers[idx], max(base, 15.0))
+    }
+
     private mutating func beginProbingIfOnline() -> [ProtectionAction] {
         guard lastSnapshot.hasActiveNetwork else {
             state = .offline
+            captiveRetryCount = 0
             return [.cancelTimers, .revertToLocalDNS, .restoreIPv6]
         }
         captivePortalURL = nil
+        captiveRetryCount = 0
         state = .probingLocalDNS
         return [
             .cancelTimers,

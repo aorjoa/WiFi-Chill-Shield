@@ -8,7 +8,7 @@ import WiFiChillShieldCore
 /// Manages macOS network service inspection, SCDynamicStore notifications,
 /// SCPreferences DNS switching, power wake monitoring, and DNS cache flushing.
 final class SystemNetworkController: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.wifichillshield.system-network", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "com.wifichillshield.system-network", qos: .utility)
     private var dynamicStore: SCDynamicStore?
     private var debounceWorkItem: DispatchWorkItem?
 
@@ -81,58 +81,80 @@ final class SystemNetworkController: @unchecked Sendable {
         }
     }
 
-    /// Sets DNS to `["127.0.0.1"]` on all currently active managed network services.
-    func applySecureDNS() {
+    /// Sets DNS to `["127.0.0.1"]` (and optionally disables IPv6) on all active managed services
+    /// in a single `SCPreferences` transaction. Returns `true` if any system setting changed.
+    @discardableResult
+    func applySecureDNS(alsoDisableIPv6: Bool = false) -> Bool {
         queue.sync {
             let snapshot = readNetworkSnapshotSync()
             let targetIDs = snapshot.activeServices.map(\.serviceID)
-            guard !targetIDs.isEmpty else { return }
+            guard !targetIDs.isEmpty else { return false }
 
-            guard let prefs = SCPreferencesCreate(nil, "com.wifichillshield.daemon" as CFString, nil) else {
+            guard let prefs = SCPreferencesCreate(nil, "com.wifichillshield.helper" as CFString, nil) else {
                 DaemonLog.error("SCPreferencesCreate failed when applying secure DNS")
-                return
+                return false
             }
             guard lockPreferences(prefs) else {
                 DaemonLog.error("Failed to lock SCPreferences when applying secure DNS")
-                return
+                return false
             }
             defer { SCPreferencesUnlock(prefs) }
 
-            var changed = false
+            var dnsChanged = false
+            var ipv6Changed = false
             for serviceID in targetIDs {
                 guard let service = SCNetworkServiceCopy(prefs, serviceID as CFString) else { continue }
                 if setDNSServers(["127.0.0.1"], on: service) {
-                    changed = true
+                    dnsChanged = true
                 }
                 managedServiceIDs.insert(serviceID)
+
+                if alsoDisableIPv6,
+                   let ipv6Proto = SCNetworkServiceCopyProtocol(service, kSCNetworkProtocolTypeIPv6),
+                   SCNetworkProtocolGetEnabled(ipv6Proto),
+                   SCNetworkProtocolSetEnabled(ipv6Proto, false) {
+                    ipv6Changed = true
+                    disabledIPv6ServiceIDs.insert(serviceID)
+                }
             }
 
+            let changed = dnsChanged || ipv6Changed
             if changed {
                 if !SCPreferencesCommitChanges(prefs) || !SCPreferencesApplyChanges(prefs) {
-                    DaemonLog.error("SCPreferences commit/apply failed when setting 127.0.0.1")
-                } else {
+                    DaemonLog.error("SCPreferences commit/apply failed when applying secure network settings")
+                    return false
+                }
+                if dnsChanged {
                     DaemonLog.info("Applied 127.0.0.1 DNS to \(targetIDs.count) active service(s)")
+                }
+                if ipv6Changed {
+                    DaemonLog.info("Disabled IPv6 on \(disabledIPv6ServiceIDs.count) active service(s)")
                 }
             }
             Self.saveServiceIDs(managedServiceIDs, to: WiFiChillShieldConstants.managedServicesPath)
+            if alsoDisableIPv6 {
+                Self.saveServiceIDs(disabledIPv6ServiceIDs, to: WiFiChillShieldConstants.managedIPv6Path)
+            }
+            return changed
         }
     }
 
     /// Disables IPv6 on all currently active managed network services while preserving
     /// each service's underlying ConfigMethod (e.g. Automatic or LinkLocal) for clean restoration.
-    func applyIPv6Disabled() {
+    @discardableResult
+    func applyIPv6Disabled() -> Bool {
         queue.sync {
             let snapshot = readNetworkSnapshotSync()
             let targetIDs = snapshot.activeServices.map(\.serviceID)
-            guard !targetIDs.isEmpty else { return }
+            guard !targetIDs.isEmpty else { return false }
 
-            guard let prefs = SCPreferencesCreate(nil, "com.wifichillshield.daemon" as CFString, nil) else {
+            guard let prefs = SCPreferencesCreate(nil, "com.wifichillshield.helper" as CFString, nil) else {
                 DaemonLog.error("SCPreferencesCreate failed when disabling IPv6")
-                return
+                return false
             }
             guard lockPreferences(prefs) else {
                 DaemonLog.error("Failed to lock SCPreferences when disabling IPv6")
-                return
+                return false
             }
             defer { SCPreferencesUnlock(prefs) }
 
@@ -153,27 +175,30 @@ final class SystemNetworkController: @unchecked Sendable {
             if changed {
                 if !SCPreferencesCommitChanges(prefs) || !SCPreferencesApplyChanges(prefs) {
                     DaemonLog.error("SCPreferences commit/apply failed when disabling IPv6")
+                    return false
                 } else {
                     DaemonLog.info("Disabled IPv6 on \(disabledIPv6ServiceIDs.count) active service(s)")
                 }
             }
             Self.saveServiceIDs(disabledIPv6ServiceIDs, to: WiFiChillShieldConstants.managedIPv6Path)
+            return changed
         }
     }
 
     /// Restores IPv6 on every service previously disabled by WiFi Chill Shield, leaving any
     /// services where the user had manually disabled IPv6 untouched.
-    func restoreIPv6() {
+    @discardableResult
+    func restoreIPv6() -> Bool {
         queue.sync {
-            guard !disabledIPv6ServiceIDs.isEmpty else { return }
+            guard !disabledIPv6ServiceIDs.isEmpty else { return false }
 
-            guard let prefs = SCPreferencesCreate(nil, "com.wifichillshield.daemon" as CFString, nil) else {
+            guard let prefs = SCPreferencesCreate(nil, "com.wifichillshield.helper" as CFString, nil) else {
                 DaemonLog.error("SCPreferencesCreate failed when restoring IPv6")
-                return
+                return false
             }
             guard lockPreferences(prefs) else {
                 DaemonLog.error("Failed to lock SCPreferences when restoring IPv6")
-                return
+                return false
             }
             defer { SCPreferencesUnlock(prefs) }
 
@@ -196,22 +221,26 @@ final class SystemNetworkController: @unchecked Sendable {
             if changed {
                 if !SCPreferencesCommitChanges(prefs) || !SCPreferencesApplyChanges(prefs) {
                     DaemonLog.error("SCPreferences commit/apply failed when restoring IPv6")
+                    return false
                 }
             }
             Self.saveServiceIDs(disabledIPv6ServiceIDs, to: WiFiChillShieldConstants.managedIPv6Path)
+            return changed
         }
     }
 
-    /// Restores DHCP/local DNS (`Empty`) on any active or previously-managed service currently pointing to `127.0.0.1`.
-    func revertToLocalDNS() {
+    /// Restores DHCP/local DNS (`Empty`) (and optionally restores IPv6) on managed services
+    /// in a single `SCPreferences` transaction. Returns `true` if any system setting changed.
+    @discardableResult
+    func revertToLocalDNS(alsoRestoreIPv6: Bool = false) -> Bool {
         queue.sync {
-            guard let prefs = SCPreferencesCreate(nil, "com.wifichillshield.daemon" as CFString, nil) else {
+            guard let prefs = SCPreferencesCreate(nil, "com.wifichillshield.helper" as CFString, nil) else {
                 DaemonLog.error("SCPreferencesCreate failed when reverting to local DNS")
-                return
+                return false
             }
             guard lockPreferences(prefs) else {
                 DaemonLog.error("Failed to lock SCPreferences when reverting to local DNS")
-                return
+                return false
             }
             defer { SCPreferencesUnlock(prefs) }
 
@@ -228,14 +257,31 @@ final class SystemNetworkController: @unchecked Sendable {
                     }
                 }
                 managedServiceIDs.remove(sid)
+
+                if alsoRestoreIPv6, disabledIPv6ServiceIDs.contains(sid),
+                   let ipv6Proto = SCNetworkServiceCopyProtocol(service, kSCNetworkProtocolTypeIPv6),
+                   !SCNetworkProtocolGetEnabled(ipv6Proto),
+                   SCNetworkProtocolSetEnabled(ipv6Proto, true) {
+                    changed = true
+                    DaemonLog.info("Restored IPv6 on service \(sid)")
+                }
+            }
+
+            if alsoRestoreIPv6 {
+                disabledIPv6ServiceIDs.removeAll()
             }
 
             if changed {
                 if !SCPreferencesCommitChanges(prefs) || !SCPreferencesApplyChanges(prefs) {
-                    DaemonLog.error("SCPreferences commit/apply failed when restoring DHCP DNS")
+                    DaemonLog.error("SCPreferences commit/apply failed when restoring local network settings")
+                    return false
                 }
             }
             Self.saveServiceIDs(managedServiceIDs, to: WiFiChillShieldConstants.managedServicesPath)
+            if alsoRestoreIPv6 {
+                Self.saveServiceIDs(disabledIPv6ServiceIDs, to: WiFiChillShieldConstants.managedIPv6Path)
+            }
+            return changed
         }
     }
 
@@ -300,7 +346,7 @@ final class SystemNetworkController: @unchecked Sendable {
             self.onNetworkChange?(snapshot)
         }
         debounceWorkItem = item
-        queue.asyncAfter(deadline: .now() + 0.2, execute: item)
+        queue.asyncAfter(deadline: .now() + 0.5, execute: item)
     }
 
     private func setupPowerNotifications() {
@@ -501,8 +547,8 @@ final class SystemNetworkController: @unchecked Sendable {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
         process.arguments = arguments
-        process.standardOutput = Pipe()
-        process.standardError = Pipe()
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
         try? process.run()
         process.waitUntilExit()
     }

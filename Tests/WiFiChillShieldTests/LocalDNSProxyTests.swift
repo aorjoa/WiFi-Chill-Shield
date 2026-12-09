@@ -72,6 +72,35 @@ final class LocalDNSProxyTests: XCTestCase {
         XCTAssertEqual(failHeader?.rcode, 2)
     }
 
+    func testCacheServesRepeatedQueriesWithoutExtraUpstreamDoHRequests() async throws {
+        let transport = MockDoHTransport()
+        let proxy = LocalDNSProxy(port: 0, transport: transport)
+        try proxy.start()
+        defer { proxy.stop() }
+
+        let port = proxy.boundPort
+        let q1 = DNSWireProtocol.makeAQuery(domain: "cache-test.example.com", transactionID: 0x1111)
+        let r1 = try sendUDPQuery(q1, port: port)
+        XCTAssertEqual(DNSWireProtocol.parseHeader(r1)?.transactionID, 0x1111)
+
+        // Second query for the same domain with a different Transaction ID should hit the in-memory cache
+        let q2 = DNSWireProtocol.makeAQuery(domain: "CACHE-TEST.example.com", transactionID: 0x2222)
+        let r2 = try sendUDPQuery(q2, port: port)
+        XCTAssertEqual(DNSWireProtocol.parseHeader(r2)?.transactionID, 0x2222)
+        XCTAssertEqual(DNSWireProtocol.parseHeader(r2)?.isResponse, true)
+
+        let upstreamCallsBeforeClear = await transport.receivedQueries.count
+        XCTAssertEqual(upstreamCallsBeforeClear, 1)
+
+        // Clearing cache forces a fresh upstream query
+        proxy.clearCache()
+        let q3 = DNSWireProtocol.makeAQuery(domain: "cache-test.example.com", transactionID: 0x3333)
+        let r3 = try sendUDPQuery(q3, port: port)
+        XCTAssertEqual(DNSWireProtocol.parseHeader(r3)?.transactionID, 0x3333)
+        let upstreamCallsAfterClear = await transport.receivedQueries.count
+        XCTAssertEqual(upstreamCallsAfterClear, 2)
+    }
+
     func testLiveCloudflareDoHConnectivity() async throws {
         let client = CloudflareDoHClient(requestTimeout: 5.0)
         let endpoint = try await client.verifyConnectivity()

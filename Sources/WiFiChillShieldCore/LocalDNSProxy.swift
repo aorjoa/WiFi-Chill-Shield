@@ -25,15 +25,40 @@ public struct ProxyStats: Sendable, Equatable {
     public let queriesForwarded: UInt64
     public let lastLatencyMs: Double?
     public let lastEndpoint: String?
+    public let lastSuccessDate: Date?
+
+    public init(
+        queriesForwarded: UInt64,
+        lastLatencyMs: Double?,
+        lastEndpoint: String?,
+        lastSuccessDate: Date? = nil
+    ) {
+        self.queriesForwarded = queriesForwarded
+        self.lastLatencyMs = lastLatencyMs
+        self.lastEndpoint = lastEndpoint
+        self.lastSuccessDate = lastSuccessDate
+    }
 }
 
 /// Lightweight native Swift UDP + TCP DNS server bound to 127.0.0.1:<port> that forwards
-/// wire-format DNS queries to a `DoHTransport` (Cloudflare 1.1.1.1 DoH).
+/// wire-format DNS queries to a `DoHTransport` (Cloudflare 1.1.1.1 DoH) with bounded TTL caching,
+/// in-flight query coalescing, and concurrency limits.
 public final class LocalDNSProxy: @unchecked Sendable {
+    private struct CacheEntry {
+        let response: Data
+        let expiresAt: UInt64 // DispatchTime uptimeNanoseconds
+        let endpoint: String
+    }
+
     private let transport: any DoHTransport
     private let requestedPort: UInt16
-    private let ioQueue = DispatchQueue(label: "com.wifichillshield.local-dns-proxy.io", qos: .userInitiated, attributes: .concurrent)
+    private let ioQueue = DispatchQueue(label: "com.wifichillshield.local-dns-proxy.io", qos: .utility)
+    private let tcpIOQueue = DispatchQueue(label: "com.wifichillshield.local-dns-proxy.tcp", qos: .utility, attributes: .concurrent)
     private let stateLock = NSLock()
+
+    private let maxCacheEntries = 512
+    private let maxInFlightQueries = 64
+    private let maxConcurrentTCPClients = 16
 
     private var udpFD: Int32 = -1
     private var tcpFD: Int32 = -1
@@ -45,6 +70,12 @@ public final class LocalDNSProxy: @unchecked Sendable {
     private var queriesForwarded: UInt64 = 0
     private var lastLatencyMs: Double?
     private var lastEndpoint: String?
+    private var lastSuccessDate: Date?
+
+    private var cache: [DNSWireProtocol.QuestionKey: CacheEntry] = [:]
+    private var inFlight: [DNSWireProtocol.QuestionKey: Task<(Data, String, Double)?, Never>] = [:]
+    private var activeQueryCount: Int = 0
+    private var activeTCPClientCount: Int = 0
 
     public init(port: UInt16 = 53, transport: any DoHTransport) {
         self.requestedPort = port
@@ -73,8 +104,16 @@ public final class LocalDNSProxy: @unchecked Sendable {
         return ProxyStats(
             queriesForwarded: queriesForwarded,
             lastLatencyMs: lastLatencyMs,
-            lastEndpoint: lastEndpoint
+            lastEndpoint: lastEndpoint,
+            lastSuccessDate: lastSuccessDate
         )
+    }
+
+    /// Clears the in-memory DNS response cache (called on network switch or DoH reset).
+    public func clearCache() {
+        stateLock.withLock {
+            cache.removeAll(keepingCapacity: false)
+        }
     }
 
     public func start() throws {
@@ -141,8 +180,14 @@ public final class LocalDNSProxy: @unchecked Sendable {
         tcpFD = -1
         boundPortValue = 0
         isRunningValue = false
+        cache.removeAll(keepingCapacity: false)
+        let pendingTasks = Array(inFlight.values)
+        inFlight.removeAll(keepingCapacity: false)
         stateLock.unlock()
 
+        for task in pendingTasks {
+            task.cancel()
+        }
         uSource?.cancel()
         tSource?.cancel()
     }
@@ -217,8 +262,33 @@ public final class LocalDNSProxy: @unchecked Sendable {
             let capturedAddr = clientAddr
             let capturedLen = clientAddrLen
 
+            // Fast path: serve unexpired cache hit inline on ioQueue without even spawning a Task!
+            if let cachedReply = lookupCachedResponse(for: queryData) {
+                sendUDPReply(fd: fd, data: cachedReply, to: capturedAddr, addrLen: capturedLen)
+                continue
+            }
+
+            let admitted = stateLock.withLock { () -> Bool in
+                if activeQueryCount >= maxInFlightQueries {
+                    return false
+                }
+                activeQueryCount += 1
+                return true
+            }
+            guard admitted else {
+                if let servFail = DNSWireProtocol.makeServFailResponse(for: queryData) {
+                    sendUDPReply(fd: fd, data: servFail, to: capturedAddr, addrLen: capturedLen)
+                }
+                continue
+            }
+
             Task { [weak self] in
                 guard let self else { return }
+                defer {
+                    self.stateLock.withLock {
+                        self.activeQueryCount = max(0, self.activeQueryCount - 1)
+                    }
+                }
                 let reply = await self.resolveQuery(queryData)
                 guard let reply else { return }
                 self.sendUDPReply(fd: fd, data: reply, to: capturedAddr, addrLen: capturedLen)
@@ -257,38 +327,52 @@ public final class LocalDNSProxy: @unchecked Sendable {
                 break
             }
 
+            let admittedTCP = stateLock.withLock { () -> Bool in
+                if activeTCPClientCount >= maxConcurrentTCPClients {
+                    return false
+                }
+                activeTCPClientCount += 1
+                return true
+            }
+            guard admittedTCP else {
+                Darwin.close(clientFD)
+                continue
+            }
+
             // Configure short blocking timeouts for the accepted TCP client socket
             let flags = fcntl(clientFD, F_GETFL, 0)
             if flags >= 0 {
                 _ = fcntl(clientFD, F_SETFL, flags & ~O_NONBLOCK)
             }
-            var timeout = timeval(tv_sec: 5, tv_usec: 0)
+            var timeout = timeval(tv_sec: 2, tv_usec: 500_000)
             _ = setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
             _ = setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
             var noSigPipe: Int32 = 1
             _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
-            ioQueue.async { [weak self] in
-                guard let self else {
-                    Darwin.close(clientFD)
-                    return
-                }
-                self.serveTCPClient(clientFD: clientFD)
-            }
+            serveTCPClient(clientFD: clientFD)
         }
     }
 
     private func serveTCPClient(clientFD: Int32) {
         Task { [weak self] in
-            defer { Darwin.close(clientFD) }
+            defer {
+                Darwin.close(clientFD)
+                self?.stateLock.withLock {
+                    if let s = self {
+                        s.activeTCPClientCount = max(0, s.activeTCPClientCount - 1)
+                    }
+                }
+            }
             guard let self else { return }
 
-            // Handle up to 16 sequential RFC 1035 TCP DNS messages on one connection
+            // Handle up to 16 sequential RFC 1035 TCP DNS messages on one connection.
+            // Blocking read/write runs on `tcpIOQueue` so Swift Concurrency's cooperative thread pool is never blocked.
             for _ in 0..<16 {
-                guard let lenBytes = Self.readExact(fd: clientFD, count: 2) else { break }
+                guard let lenBytes = await self.readExactAsync(fd: clientFD, count: 2) else { break }
                 let msgLen = (Int(lenBytes[0]) << 8) | Int(lenBytes[1])
                 guard msgLen >= DNSWireProtocol.headerLength, msgLen <= 65535 else { break }
-                guard let query = Self.readExact(fd: clientFD, count: msgLen) else { break }
+                guard let query = await self.readExactAsync(fd: clientFD, count: msgLen) else { break }
 
                 guard let reply = await self.resolveQuery(query), reply.count <= 65535 else { break }
                 var framed = Data(capacity: 2 + reply.count)
@@ -296,24 +380,131 @@ public final class LocalDNSProxy: @unchecked Sendable {
                 framed.append(UInt8(reply.count & 0xFF))
                 framed.append(reply)
 
-                if !Self.writeAll(fd: clientFD, data: framed) {
+                if !(await self.writeAllAsync(fd: clientFD, data: framed)) {
                     break
                 }
             }
         }
     }
 
+    private func readExactAsync(fd: Int32, count: Int) async -> Data? {
+        await withCheckedContinuation { continuation in
+            tcpIOQueue.async {
+                continuation.resume(returning: Self.readExact(fd: fd, count: count))
+            }
+        }
+    }
+
+    private func writeAllAsync(fd: Int32, data: Data) async -> Bool {
+        await withCheckedContinuation { continuation in
+            tcpIOQueue.async {
+                continuation.resume(returning: Self.writeAll(fd: fd, data: data))
+            }
+        }
+    }
+
+    private func lookupCachedResponse(for query: Data) -> Data? {
+        guard let header = DNSWireProtocol.parseHeader(query),
+              let key = DNSWireProtocol.extractQuestionKey(from: query) else {
+            return nil
+        }
+        let now = DispatchTime.now().uptimeNanoseconds
+        let hit: CacheEntry? = stateLock.withLock {
+            guard let entry = cache[key] else { return nil }
+            if entry.expiresAt > now {
+                queriesForwarded += 1
+                lastEndpoint = entry.endpoint
+                return entry
+            }
+            cache.removeValue(forKey: key)
+            return nil
+        }
+        guard let hit else { return nil }
+        return DNSWireProtocol.settingTransactionID(header.transactionID, in: hit.response)
+    }
+
     private func resolveQuery(_ query: Data) async -> Data? {
+        if let cached = lookupCachedResponse(for: query) {
+            return cached
+        }
+
+        guard let header = DNSWireProtocol.parseHeader(query) else {
+            return nil
+        }
+
+        if let key = DNSWireProtocol.extractQuestionKey(from: query) {
+            let (task, isLeader): (Task<(Data, String, Double)?, Never>, Bool) = stateLock.withLock {
+                if let existing = inFlight[key] {
+                    return (existing, false)
+                }
+                let created = Task<(Data, String, Double)?, Never> { [weak self] in
+                    guard let self else { return nil }
+                    do {
+                        let result = try await self.transport.forward(query: query)
+                        self.storeInCacheIfEligible(key: key, response: result.response, endpoint: result.endpoint)
+                        return (result.response, result.endpoint, result.latencyMs)
+                    } catch {
+                        return nil
+                    }
+                }
+                inFlight[key] = created
+                return (created, true)
+            }
+
+            let outcome = await task.value
+            if isLeader {
+                stateLock.withLock {
+                    _ = inFlight.removeValue(forKey: key)
+                }
+            }
+
+            if let (response, endpoint, latencyMs) = outcome {
+                stateLock.withLock {
+                    queriesForwarded += 1
+                    lastLatencyMs = latencyMs
+                    lastEndpoint = endpoint
+                    lastSuccessDate = Date()
+                }
+                return DNSWireProtocol.settingTransactionID(header.transactionID, in: response)
+            }
+            return DNSWireProtocol.makeServFailResponse(for: query)
+        }
+
+        // Fallback for non-standard/multi-question queries (uncached)
         do {
             let result = try await transport.forward(query: query)
             stateLock.withLock {
                 queriesForwarded += 1
                 lastLatencyMs = result.latencyMs
                 lastEndpoint = result.endpoint
+                lastSuccessDate = Date()
             }
             return result.response
         } catch {
             return DNSWireProtocol.makeServFailResponse(for: query)
+        }
+    }
+
+    private func storeInCacheIfEligible(key: DNSWireProtocol.QuestionKey, response: Data, endpoint: String) {
+        guard let ttlSeconds = DNSWireProtocol.extractCacheTTL(from: response) else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        let expiresAt = now &+ UInt64(ttlSeconds * 1_000_000_000)
+
+        stateLock.withLock {
+            if cache.count >= maxCacheEntries {
+                // First evict expired entries; if still full, drop the earliest-expiring quarter
+                cache = cache.filter { $0.value.expiresAt > now }
+                if cache.count >= maxCacheEntries {
+                    let dropCount = max(1, maxCacheEntries / 4)
+                    let oldestKeys = cache.sorted { $0.value.expiresAt < $1.value.expiresAt }
+                        .prefix(dropCount)
+                        .map(\.key)
+                    for k in oldestKeys {
+                        cache.removeValue(forKey: k)
+                    }
+                }
+            }
+            cache[key] = CacheEntry(response: response, expiresAt: expiresAt, endpoint: endpoint)
         }
     }
 

@@ -31,14 +31,16 @@ final class NetworkSnapshotTests: XCTestCase {
             primaryInterface: "en0",
             primaryRouter: "192.168.1.1",
             activeServices: [baseService],
-            wifiProfileID: "profile-A"
+            wifiProfileID: "profile-A",
+            wifiAutoJoinTimestamp: "12/09/2026 15:00:00"
         )
         let snap2 = NetworkSnapshot(
             primaryServiceID: "SVC-WIFI",
             primaryInterface: "en0",
             primaryRouter: "192.168.1.1",
             activeServices: [securedService],
-            wifiProfileID: "profile-A"
+            wifiProfileID: "profile-A",
+            wifiAutoJoinTimestamp: "12/09/2026 15:08:00"
         )
 
         XCTAssertEqual(snap1.networkFingerprint, snap2.networkFingerprint)

@@ -12,8 +12,10 @@ final class DaemonIPCClient: ObservableObject {
     @Published private(set) var hasLegacyExternalHelper: Bool = false
 
     private let socketPath: String
-    private let ioQueue = DispatchQueue(label: "com.wifichillshield.app.ipc-client", qos: .userInitiated)
+    private let ioQueue = DispatchQueue(label: "com.wifichillshield.app.ipc-client", qos: .utility)
     private var didAttemptAutoReload = false
+    private var isPopoverVisible = false
+    private var deferredStatus: DaemonStatus?
 
     // Accessed only on ioQueue
     nonisolated(unsafe) private var socketFD: Int32 = -1
@@ -21,6 +23,7 @@ final class DaemonIPCClient: ObservableObject {
     nonisolated(unsafe) private var receiveBuffer = Data()
     nonisolated(unsafe) private var shouldRun = false
     nonisolated(unsafe) private var sentLaunchResume = false
+    nonisolated(unsafe) private var reconnectAttempts = 0
 
     init(socketPath: String = WiFiChillShieldConstants.socketPath) {
         self.socketPath = socketPath
@@ -54,6 +57,19 @@ final class DaemonIPCClient: ObservableObject {
         builtInHelperStatus = status
         hasLegacyExternalHelper = legacy
         helperInstalled = status == .enabled || status == .requiresApproval || legacy
+    }
+
+    func setPopoverVisible(_ visible: Bool) {
+        isPopoverVisible = visible
+        if visible {
+            if let deferred = deferredStatus {
+                deferredStatus = nil
+                status = deferred
+            }
+            if isConnected {
+                sendCommand(.getStatus)
+            }
+        }
     }
 
     func setEnabled(_ enabled: Bool) {
@@ -93,6 +109,7 @@ final class DaemonIPCClient: ObservableObject {
         refreshHelperInstalledStatus()
         ioQueue.async { [weak self] in
             guard let self else { return }
+            self.reconnectAttempts = 0
             self.closeConnectionOnIOQueue()
             self.connectIfNeeded()
         }
@@ -147,13 +164,21 @@ final class DaemonIPCClient: ObservableObject {
 
         guard connectRes == 0 else {
             Darwin.close(fd)
+            let shouldRefreshHelper = (reconnectAttempts == 0 || reconnectAttempts % 3 == 0)
             Task { @MainActor [weak self] in
-                self?.isConnected = false
-                self?.refreshHelperInstalledStatus()
+                guard let self else { return }
+                if self.isConnected {
+                    self.isConnected = false
+                }
+                if shouldRefreshHelper {
+                    self.refreshHelperInstalledStatus()
+                }
             }
             scheduleReconnectOnIOQueue()
             return
         }
+
+        reconnectAttempts = 0
 
         let flags = fcntl(fd, F_GETFL, 0)
         if flags >= 0 {
@@ -223,8 +248,14 @@ final class DaemonIPCClient: ObservableObject {
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         let wasConnected = self.isConnected
-                        self.status = newStatus
                         self.isConnected = true
+                        if self.isPopoverVisible || !wasConnected || Self.hasStructuralChange(from: self.status, to: newStatus) {
+                            self.deferredStatus = nil
+                            self.status = newStatus
+                        } else {
+                            // Popover is closed and only query count / latency ticked: avoid waking SwiftUI
+                            self.deferredStatus = newStatus
+                        }
                         if !wasConnected {
                             self.refreshHelperInstalledStatus()
                         }
@@ -264,9 +295,23 @@ final class DaemonIPCClient: ObservableObject {
 
     private nonisolated func scheduleReconnectOnIOQueue() {
         guard shouldRun else { return }
-        ioQueue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+        let delays: [TimeInterval] = [2.0, 4.0, 8.0, 15.0]
+        let delay = delays[min(reconnectAttempts, delays.count - 1)]
+        reconnectAttempts = min(reconnectAttempts + 1, delays.count)
+        ioQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
             self?.connectIfNeeded()
         }
+    }
+
+    private static func hasStructuralChange(from old: DaemonStatus, to new: DaemonStatus) -> Bool {
+        old.state != new.state ||
+        old.isEnabled != new.isEnabled ||
+        old.disableIPv6 != new.disableIPv6 ||
+        old.primaryInterface != new.primaryInterface ||
+        old.activeServices != new.activeServices ||
+        old.captivePortalURL != new.captivePortalURL ||
+        old.lastError != new.lastError ||
+        old.daemonVersion != new.daemonVersion
     }
 
     private nonisolated func writeAllOnIOQueue(fd: Int32, data: Data) -> Bool {

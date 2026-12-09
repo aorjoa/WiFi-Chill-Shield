@@ -4,11 +4,13 @@ import Combine
 import WiFiChillShieldCore
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var cancellables: Set<AnyCancellable> = []
     private var eventMonitor: Any?
+    private var lastRenderedStyle: MenuBarIconRenderer.VisualStyle?
+    private var lastStatusToolTip: String?
 
     private let ipcClient = DaemonIPCClient()
     private let loginItem = LoginItemManager()
@@ -59,6 +61,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pop.contentSize = NSSize(width: 310, height: 360)
         pop.behavior = .transient
         pop.animates = true
+        pop.delegate = self
         pop.contentViewController = NSHostingController(rootView: contentView)
         self.popover = pop
 
@@ -109,12 +112,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Connect to background helper daemon
         ipcClient.start()
+    }
 
-        // Dismiss popover when clicking outside (paused while editing credentials in Settings)
+    private func installPopoverDismissMonitorIfNeeded() {
+        guard eventMonitor == nil else { return }
         eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             guard let self, self.popover.isShown, !self.isShowingSettings else { return }
             self.popover.performClose(nil)
         }
+    }
+
+    private func removePopoverDismissMonitor() {
+        if let monitor = eventMonitor {
+            NSEvent.removeMonitor(monitor)
+            eventMonitor = nil
+        }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        removePopoverDismissMonitor()
+        ipcClient.setPopoverVisible(false)
     }
 
     private func updateSettingsPopoverBehavior(showingSettings: Bool) {
@@ -123,19 +140,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if let monitor = eventMonitor {
-            NSEvent.removeMonitor(monitor)
-            eventMonitor = nil
-        }
+        removePopoverDismissMonitor()
     }
 
     private func updateStatusBarIcon(state: ProtectionState, connected: Bool) {
         guard let button = statusItem.button else { return }
         let style = MenuBarIconRenderer.visualStyle(for: state, connectedToDaemon: connected)
-        button.image = MenuBarIconRenderer.image(for: style)
-        button.toolTip = connected
+        let tooltip = connected
             ? "WiFi Chill Shield — \(state.displayTitle)"
             : "WiFi Chill Shield — Helper not connected"
+        if style != lastRenderedStyle {
+            lastRenderedStyle = style
+            button.image = MenuBarIconRenderer.image(for: style)
+        }
+        if tooltip != lastStatusToolTip {
+            lastStatusToolTip = tooltip
+            button.toolTip = tooltip
+        }
     }
 
     @objc private func togglePopover(_ sender: AnyObject?) {
@@ -144,7 +165,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             popover.performClose(sender)
         } else {
             ipcClient.refreshHelperInstalledStatus()
+            ipcClient.setPopoverVisible(true)
             loginItem.refresh()
+            installPopoverDismissMonitorIfNeeded()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             NSApp.activate(ignoringOtherApps: true)
         }

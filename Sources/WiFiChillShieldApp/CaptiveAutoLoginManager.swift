@@ -87,8 +87,10 @@ final class CaptiveAutoLoginManager: NSObject, ObservableObject, WKNavigationDel
     private var transientRetryCount = 0
     private var lastPortalURLString: String?
     private var lastPrimaryInterface: String?
+    private var autoRetryCooldownUntil: Date?
 
     private let maxTransientRetries = 3
+    private let failedAutoRetryCooldownSeconds: TimeInterval = 30.0
 
     init(
         store: CaptiveAutoLoginStore,
@@ -118,6 +120,9 @@ final class CaptiveAutoLoginManager: NSObject, ObservableObject, WKNavigationDel
                 }
                 return
             }
+            if let cooldown = autoRetryCooldownUntil, Date() < cooldown {
+                return
+            }
             if attemptTracker.shouldAttempt(for: status.state) {
                 transientRetryCount = 0
                 startAutoLogin(
@@ -129,6 +134,7 @@ final class CaptiveAutoLoginManager: NSObject, ObservableObject, WKNavigationDel
         case .secureDNSActive:
             let completedProvider = activeProvider
             attemptTracker.observeNonCaptiveState(status.state)
+            autoRetryCooldownUntil = nil
             tearDownWebView()
             if let completedProvider, didSubmitInCurrentRun {
                 AutoLoginLog.write("Auto sign-in succeeded for \(completedProvider.displayName); 1.1.1.1 DoH active")
@@ -162,6 +168,7 @@ final class CaptiveAutoLoginManager: NSObject, ObservableObject, WKNavigationDel
         let iface = primaryInterface ?? lastPrimaryInterface
         lastPrimaryInterface = iface
         transientRetryCount = 0
+        autoRetryCooldownUntil = nil
         attemptTracker.resetForManualRetry()
         _ = attemptTracker.shouldAttempt(for: .captivePortalWaiting)
         startAutoLogin(portalURLString: portalURLString, primaryInterface: iface)
@@ -331,6 +338,7 @@ final class CaptiveAutoLoginManager: NSObject, ObservableObject, WKNavigationDel
         }
 
         let provider = activeProvider
+        autoRetryCooldownUntil = Date().addingTimeInterval(failedAutoRetryCooldownSeconds)
         tearDownWebView()
         uiStatus = .needsManualAction(
             provider: provider,

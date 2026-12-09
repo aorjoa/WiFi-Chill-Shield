@@ -6,7 +6,7 @@ import WiFiChillShieldCore
 /// Authenticated local Unix Domain Socket server for IPC between `WiFi Chill Shield.app` and `wifichillshieldd`.
 final class UnixSocketServer: @unchecked Sendable {
     private let socketPath: String
-    private let queue = DispatchQueue(label: "com.wifichillshield.unix-socket-server", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "com.wifichillshield.unix-socket-server", qos: .utility)
     private var listenFD: Int32 = -1
     private var acceptSource: DispatchSourceRead?
 

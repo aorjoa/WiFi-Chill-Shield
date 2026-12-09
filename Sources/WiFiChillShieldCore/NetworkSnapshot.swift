@@ -117,7 +117,6 @@ public struct NetworkSnapshot: Codable, Equatable, Sendable {
             primaryInterface ?? "none",
             primaryRouter ?? "none",
             wifiProfileID ?? "none",
-            wifiAutoJoinTimestamp ?? "none",
             sortedServices
         ].joined(separator: "#")
     }

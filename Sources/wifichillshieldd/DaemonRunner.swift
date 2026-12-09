@@ -3,6 +3,19 @@ import Network
 import WiFiChillShieldCore
 
 enum DaemonLog {
+    private static let maxLogFileBytes: UInt64 = 262_144
+
+    static func trimIfOversized() {
+        let path = WiFiChillShieldConstants.logPath
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let size = attrs[.size] as? UInt64,
+              size > maxLogFileBytes else {
+            return
+        }
+        // Truncate in place so launchd's stderr file descriptor stays valid
+        _ = truncate(path, 0)
+    }
+
     static func info(_ message: String) {
         write(level: "INFO", message: message)
     }
@@ -48,6 +61,7 @@ actor DaemonRunner {
     private var telemetryTask: Task<Void, Never>?
     private var probeGeneration: UInt64 = 0
     private var lastBroadcastQueries: UInt64 = 0
+    private var lastBroadcastSnapshot: DaemonStatus?
     private var currentEndpoint: String = WiFiChillShieldConstants.primaryDoHEndpoint
 
     init() {
@@ -66,11 +80,11 @@ actor DaemonRunner {
     }
 
     func start() async {
+        DaemonLog.trimIfOversized()
         DaemonLog.info("wifichillshieldd v\(WiFiChillShieldConstants.daemonVersion) starting…")
 
         // Ensure any stale 127.0.0.1 DNS or disabled IPv6 left from an unexpected crash/reboot is cleared before probing.
-        networkController.revertToLocalDNS()
-        networkController.restoreIPv6()
+        networkController.revertToLocalDNS(alsoRestoreIPv6: true)
         interfaceRegistry.start()
 
         await dohClient.setFailureThresholdHandler { [weak self] in
@@ -120,7 +134,7 @@ actor DaemonRunner {
         // Periodic lightweight telemetry push for connected menu bar UI when query counter advances
         telemetryTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
                 await self?.broadcastTelemetryIfNeeded()
             }
         }
@@ -134,9 +148,9 @@ actor DaemonRunner {
         telemetryTask = nil
         networkController.stopMonitoring()
         interfaceRegistry.stop()
-        networkController.revertToLocalDNS()
-        networkController.restoreIPv6()
-        networkController.flushSystemDNSCache()
+        if networkController.revertToLocalDNS(alsoRestoreIPv6: true) {
+            networkController.flushSystemDNSCache()
+        }
         proxy.stop()
         ipcServer.stop()
         DaemonLog.info("Clean shutdown complete.")
@@ -208,11 +222,16 @@ actor DaemonRunner {
             DaemonLog.info("State transition: \(previousState.displayTitle) -> \(stateMachine.state.displayTitle)")
         }
         await execute(actions)
-        broadcastStatus()
+        broadcastStatusIfChanged()
     }
 
     private func execute(_ actions: [ProtectionAction]) async {
-        for action in actions {
+        var didMutateNetworkConfig = false
+        var index = 0
+        while index < actions.count {
+            let action = actions[index]
+            let nextAction = (index + 1 < actions.count) ? actions[index + 1] : nil
+
             switch action {
             case .cancelTimers:
                 activeTimerTask?.cancel()
@@ -220,7 +239,14 @@ actor DaemonRunner {
                 probeGeneration &+= 1
 
             case .revertToLocalDNS:
-                networkController.revertToLocalDNS()
+                if nextAction == .restoreIPv6 {
+                    if networkController.revertToLocalDNS(alsoRestoreIPv6: true) {
+                        didMutateNetworkConfig = true
+                    }
+                    index += 1
+                } else if networkController.revertToLocalDNS() {
+                    didMutateNetworkConfig = true
+                }
 
             case .applySecureDNS:
                 guard proxy.isRunning else {
@@ -228,19 +254,34 @@ actor DaemonRunner {
                     await handleEvent(.proxyBindFailed("Local DNS proxy on port 53 is not running"))
                     return
                 }
-                networkController.applySecureDNS()
+                if nextAction == .applyIPv6Disabled {
+                    if networkController.applySecureDNS(alsoDisableIPv6: true) {
+                        didMutateNetworkConfig = true
+                    }
+                    index += 1
+                } else if networkController.applySecureDNS() {
+                    didMutateNetworkConfig = true
+                }
 
             case .applyIPv6Disabled:
-                networkController.applyIPv6Disabled()
+                if networkController.applyIPv6Disabled() {
+                    didMutateNetworkConfig = true
+                }
 
             case .restoreIPv6:
-                networkController.restoreIPv6()
+                if networkController.restoreIPv6() {
+                    didMutateNetworkConfig = true
+                }
 
             case .resetDoHConnections:
+                proxy.clearCache()
                 await dohClient.resetConnections()
 
             case .flushSystemDNSCache:
-                networkController.flushSystemDNSCache()
+                if didMutateNetworkConfig {
+                    networkController.flushSystemDNSCache()
+                    didMutateNetworkConfig = false
+                }
 
             case .runCaptiveProbe:
                 let generation = probeGeneration
@@ -284,6 +325,7 @@ actor DaemonRunner {
                     }
                 }
             }
+            index += 1
         }
     }
 
@@ -336,6 +378,10 @@ actor DaemonRunner {
 
     private func runHealthCheck(generation: UInt64) async {
         guard generation == probeGeneration, stateMachine.state == .secureDNSActive else { return }
+        // If real user DNS queries succeeded recently, skip the synthetic HTTPS probe to save CPU & network wakeups.
+        if let lastSuccess = proxy.stats.lastSuccessDate, Date().timeIntervalSince(lastSuccess) < 50.0 {
+            return
+        }
         do {
             let endpoint = try await dohClient.verifyConnectivity()
             currentEndpoint = endpoint
@@ -367,7 +413,32 @@ actor DaemonRunner {
     private func broadcastStatus() {
         let status = makeStatus()
         lastBroadcastQueries = status.queriesForwarded
+        lastBroadcastSnapshot = status
         ipcServer.broadcast(.status(status))
+    }
+
+    private func broadcastStatusIfChanged() {
+        guard ipcServer.connectedClientCount > 0 else { return }
+        let status = makeStatus()
+        if let prev = lastBroadcastSnapshot, Self.isVisuallyEquivalent(prev, status) {
+            return
+        }
+        lastBroadcastQueries = status.queriesForwarded
+        lastBroadcastSnapshot = status
+        ipcServer.broadcast(.status(status))
+    }
+
+    private static func isVisuallyEquivalent(_ lhs: DaemonStatus, _ rhs: DaemonStatus) -> Bool {
+        lhs.state == rhs.state &&
+        lhs.isEnabled == rhs.isEnabled &&
+        lhs.disableIPv6 == rhs.disableIPv6 &&
+        lhs.primaryInterface == rhs.primaryInterface &&
+        lhs.activeServices == rhs.activeServices &&
+        lhs.dohEndpoint == rhs.dohEndpoint &&
+        lhs.queriesForwarded == rhs.queriesForwarded &&
+        lhs.captivePortalURL == rhs.captivePortalURL &&
+        lhs.lastError == rhs.lastError &&
+        lhs.daemonVersion == rhs.daemonVersion
     }
 
     private func broadcastTelemetryIfNeeded() {

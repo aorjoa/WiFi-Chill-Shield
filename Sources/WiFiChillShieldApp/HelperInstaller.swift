@@ -218,7 +218,7 @@ enum HelperInstaller {
             <key>StandardErrorPath</key>
             <string>\(WiFiChillShieldConstants.logPath)</string>
             <key>ProcessType</key>
-            <string>Interactive</string>
+            <string>Standard</string>
             <key>AssociatedBundleIdentifiers</key>
             <array>
                 <string>\(WiFiChillShieldConstants.appBundleID)</string>

@@ -6,10 +6,9 @@ import Network
 /// during captive portal isolation.
 public final class ScopedInterfaceRegistry: @unchecked Sendable {
     private let lock = NSLock()
-    private let queue = DispatchQueue(label: "com.wifichillshield.interface-registry")
+    private let queue = DispatchQueue(label: "com.wifichillshield.interface-registry", qos: .utility)
     private var interfacesByName: [String: NWInterface] = [:]
     private var globalMonitor: NWPathMonitor?
-    private var wifiMonitor: NWPathMonitor?
 
     public init() {}
 
@@ -27,13 +26,6 @@ public final class ScopedInterfaceRegistry: @unchecked Sendable {
             }
             gMon.start(queue: queue)
             self.globalMonitor = gMon
-
-            let wMon = NWPathMonitor(requiredInterfaceType: .wifi)
-            wMon.pathUpdateHandler = { [weak self] path in
-                self?.record(interfaces: path.availableInterfaces)
-            }
-            wMon.start(queue: queue)
-            self.wifiMonitor = wMon
         }
     }
 
@@ -41,8 +33,6 @@ public final class ScopedInterfaceRegistry: @unchecked Sendable {
         lock.withLock {
             globalMonitor?.cancel()
             globalMonitor = nil
-            wifiMonitor?.cancel()
-            wifiMonitor = nil
         }
     }
 

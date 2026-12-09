@@ -3,12 +3,15 @@ import WiFiChillShieldCore
 
 /// Renders crisp Retina vector outline icons (18x18pt) for the macOS top-right menu bar.
 enum MenuBarIconRenderer {
-    enum VisualStyle: Equatable {
+    enum VisualStyle: Equatable, Hashable {
         case secureGreenOutline
         case captiveAmberOutline
         case neutralLocalOutline
         case offlineSlashedOutline
     }
+
+    private static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var cachedImages: [VisualStyle: NSImage] = [:]
 
     static func visualStyle(for state: ProtectionState, connectedToDaemon: Bool) -> VisualStyle {
         guard connectedToDaemon else {
@@ -27,6 +30,17 @@ enum MenuBarIconRenderer {
     }
 
     static func image(for style: VisualStyle) -> NSImage {
+        if let cached = cacheLock.withLock({ cachedImages[style] }) {
+            return cached
+        }
+        let rendered = renderImage(for: style)
+        cacheLock.withLock {
+            cachedImages[style] = rendered
+        }
+        return rendered
+    }
+
+    private static func renderImage(for style: VisualStyle) -> NSImage {
         let size = NSSize(width: 18, height: 18)
         let image = NSImage(size: size, flipped: false) { rect in
             let strokeColor: NSColor

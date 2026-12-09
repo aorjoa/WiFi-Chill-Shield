@@ -15,7 +15,7 @@
     <key>StandardErrorPath</key>
     <string>/var/log/wifichillshieldd.log</string>
     <key>ProcessType</key>
-    <string>Interactive</string>
+    <string>Standard</string>
     <key>AssociatedBundleIdentifiers</key>
     <array>
         <string>com.wifichillshield.app</string>
