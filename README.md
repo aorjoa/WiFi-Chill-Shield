@@ -15,7 +15,7 @@ Public Wi-Fi networks (hotels, cafes, airports) require local DHCP DNS during th
 - **True Encrypted DNS (`1.1.1.1` DoH)** — Once `captive.apple.com` confirms internet access and `https://1.1.1.1/dns-query` responds over TLS (IP-SAN, zero bootstrap DNS loop; automatic failover to `1.0.0.1`), WiFi Chill Shield routes DNS through a built-in native Swift UDP+TCP DoH proxy on `127.0.0.1:53`.
 - **Optional Disable IPv6** — One-click toggle to disable IPv6 on active interfaces while protected (preventing IPv6 DNS leaks), while preserving and restoring your original `Automatic` / `LinkLocal` IPv6 config during captive portals, pause, quit, or uninstall.
 - **Tiny Top-Right Menu Bar Icon** — Runs silently as an `LSUIElement` agent (no Dock icon), turning into a **green outline** as soon as encrypted `1.1.1.1` DNS is active.
-- **Launch at Login & Zero Repeated Password Prompts** — Uses native `SMAppService` for login startup and a one-time-authorized LaunchDaemon (`wifichillshieldd`) so subsequent DNS switches happen silently.
+- **Built-In Helper & Launch at Login** — Uses Apple's native `SMAppService.daemon` (`BundleProgram` bundled directly inside `WiFi Chill Shield.app`) + `SMAppService.mainApp` for login startup. Approve once in **System Settings → Login Items & Extensions** with zero `/Library` installs, zero repeated password prompts, and automatic helper updates whenever the app is updated.
 - **Zero Location Services Permission** — Detects Wi-Fi changes via macOS `SCDynamicStore` (`ProfileID`, router, DHCP, and `CaptiveNetwork` state) without requesting Location access.
 
 ---
@@ -85,13 +85,9 @@ cd WiFi-Chill-Shield
 ./scripts/install.sh
 ```
 
-On first launch, click the tiny shield icon in the top-right menu bar and choose **Install Background Helper…** (one-time Touch ID / admin prompt).
+On first launch, **WiFi Chill Shield** automatically registers its built-in helper daemon (`SMAppService.daemon`) — simply approve **WiFi Chill Shield** once in **System Settings → General → Login Items & Extensions** (click **Open Login Items Settings…** in the menu bar popover). No files are copied to `/Library/LaunchDaemons`, and future app updates reload the built-in helper automatically with zero password prompts.
 
-Or install both the app and the privileged helper daemon together from the terminal:
-
-```bash
-./scripts/install.sh --with-helper
-```
+*(Upgrading from an older version that installed `/Library/LaunchDaemons/com.wifichillshield.daemon.plist`? Click **Switch to Built-In Helper…** in the popover, or run `./scripts/install.sh --clean-legacy`.)*
 
 ## Verify Encrypted DNS
 
@@ -119,10 +115,10 @@ swift test
 
 ## Uninstall
 
-Click **Uninstall Helper…** inside the menu bar popover, or run:
+Click **Disable Helper…** inside the menu bar popover and move `/Applications/WiFi Chill Shield.app` to the Trash (macOS automatically unregisters the built-in helper), or run:
 
 ```bash
 ./scripts/uninstall.sh
 ```
 
-This cleanly unloads `com.wifichillshield.daemon`, restores local DHCP DNS and IPv6 settings, and removes `/Applications/WiFi Chill Shield.app`, `/Library/LaunchDaemons/com.wifichillshield.daemon.plist`, and `/Library/Application Support/WiFiChillShield`.
+This cleanly unloads the `com.wifichillshield.helper` built-in daemon (and any legacy `com.wifichillshield.daemon`), restores local DHCP DNS and IPv6 settings, and removes `/Applications/WiFi Chill Shield.app` and any `/Library/Application Support/WiFiChillShield` config files.

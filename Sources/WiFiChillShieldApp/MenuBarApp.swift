@@ -13,7 +13,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let ipcClient = DaemonIPCClient()
     private let loginItem = LoginItemManager()
     private let autoLoginStore = CaptiveAutoLoginStore()
-    private lazy var autoLoginManager = CaptiveAutoLoginManager(store: autoLoginStore) { [weak self] in
+    private let interfaceRegistry = ScopedInterfaceRegistry()
+    private lazy var autoLoginManager = CaptiveAutoLoginManager(
+        store: autoLoginStore,
+        interfaceRegistry: interfaceRegistry
+    ) { [weak self] in
+        self?.ipcClient.forceReprobe()
+    }
+    private lazy var captivePortalWindow = CaptivePortalWindowController(
+        interfaceRegistry: interfaceRegistry
+    ) { [weak self] in
         self?.ipcClient.forceReprobe()
     }
     private var isShowingSettings = false
@@ -37,6 +46,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onSettingsVisibilityChanged: { [weak self] showing in
                 self?.updateSettingsPopoverBehavior(showingSettings: showing)
             },
+            onOpenCaptivePortal: { [weak self] urlString, iface in
+                self?.popover.performClose(nil)
+                self?.captivePortalWindow.open(portalURLString: urlString, primaryInterface: iface)
+            },
             onQuit: { [weak self] in
                 self?.quitCleanly()
             }
@@ -56,6 +69,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.updateStatusBarIcon(state: status.state, connected: connected)
                 if connected {
                     self?.autoLoginManager.observeDaemonStatus(status)
+                    if status.state.isSecureActive {
+                        self?.captivePortalWindow.close()
+                    }
                 }
             }
             .store(in: &cancellables)
@@ -64,6 +80,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Enable launch at login automatically on first run from /Applications/WiFi Chill Shield.app
         loginItem.enableByDefaultOnFirstRun()
+
+        // Auto-register built-in SMAppService.daemon on fresh installs (skipped if legacy external helper exists
+        // or if the user explicitly disabled the built-in helper). Note: macOS reports `.notFound` before first register().
+        if Bundle.main.bundleURL.pathExtension == "app",
+           !HelperInstaller.hasLegacyExternalHelper(),
+           !HelperInstaller.isUserDisabledBuiltInHelper {
+            let builtIn = HelperInstaller.builtInStatus()
+            if builtIn == .notRegistered || builtIn == .notFound {
+                _ = try? HelperInstaller.registerBuiltInHelper()
+            } else if builtIn == .enabled {
+                // If the daemon was previously unloaded externally (e.g. uninstall.sh + install.sh),
+                // BTM can still report `.enabled` with no active launchd job. Recover once automatically.
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 2_500_000_000)
+                    guard let self,
+                          !self.ipcClient.isConnected,
+                          !HelperInstaller.hasLegacyExternalHelper(),
+                          !HelperInstaller.isUserDisabledBuiltInHelper,
+                          HelperInstaller.builtInStatus() == .enabled else {
+                        return
+                    }
+                    _ = try? await HelperInstaller.ensureRegisteredBuiltInHelper()
+                    self.ipcClient.reconnectNow()
+                }
+            }
+        }
 
         // Connect to background helper daemon
         ipcClient.start()

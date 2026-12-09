@@ -3,11 +3,9 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.wifichillshield.daemon</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/Library/Application Support/WiFiChillShield/wifichillshieldd</string>
-    </array>
+    <string>com.wifichillshield.helper</string>
+    <key>BundleProgram</key>
+    <string>Contents/Library/HelperTools/wifichillshieldd</string>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
@@ -18,5 +16,9 @@
     <string>/var/log/wifichillshieldd.log</string>
     <key>ProcessType</key>
     <string>Interactive</string>
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>com.wifichillshield.app</string>
+    </array>
 </dict>
 </plist>

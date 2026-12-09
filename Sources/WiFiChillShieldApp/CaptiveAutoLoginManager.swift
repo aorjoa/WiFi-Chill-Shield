@@ -70,8 +70,8 @@ private enum AutoLoginLog {
 final class CaptiveAutoLoginManager: NSObject, ObservableObject, WKNavigationDelegate {
     @Published private(set) var uiStatus: CaptiveAutoLoginUIStatus = .idle
 
+    let interfaceRegistry: ScopedInterfaceRegistry
     private let store: CaptiveAutoLoginStore
-    private let interfaceRegistry = ScopedInterfaceRegistry()
     private let onTriggerReprobe: () -> Void
 
     private var attemptTracker = CaptiveAutoLoginAttemptTracker()
@@ -90,8 +90,13 @@ final class CaptiveAutoLoginManager: NSObject, ObservableObject, WKNavigationDel
 
     private let maxTransientRetries = 3
 
-    init(store: CaptiveAutoLoginStore, onTriggerReprobe: @escaping () -> Void) {
+    init(
+        store: CaptiveAutoLoginStore,
+        interfaceRegistry: ScopedInterfaceRegistry = ScopedInterfaceRegistry(),
+        onTriggerReprobe: @escaping () -> Void
+    ) {
         self.store = store
+        self.interfaceRegistry = interfaceRegistry
         self.onTriggerReprobe = onTriggerReprobe
         super.init()
         interfaceRegistry.start()
@@ -364,10 +369,39 @@ final class CaptiveAutoLoginManager: NSObject, ObservableObject, WKNavigationDel
                let res = try? JSONDecoder().decode(PortalSubmitPayload.self, from: data) {
                 AutoLoginLog.write("Confirmation step result: \(res.status) (\(res.detail ?? ""))")
             }
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
-            onTriggerReprobe()
+            // Give the 2-step confirmation a full post-submit verification window
+            if let provider = activeProvider {
+                schedulePostSubmitVerification(for: provider)
+            } else {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                onTriggerReprobe()
+            }
         } catch {
             AutoLoginLog.write("Confirmation step JS error: \(error.localizedDescription)")
+        }
+    }
+
+    private func schedulePostSubmitVerification(for provider: CaptiveProvider) {
+        timeoutTask?.cancel()
+        timeoutTask = Task { [weak self] in
+            for delayNs in [1_500_000_000 as UInt64, 3_000_000_000, 4_000_000_000, 5_000_000_000] {
+                try? await Task.sleep(nanoseconds: delayNs)
+                guard !Task.isCancelled, let self else { return }
+                if case .submitted = self.uiStatus {
+                    self.onTriggerReprobe()
+                } else {
+                    return
+                }
+            }
+            guard !Task.isCancelled, let self else { return }
+            if case .submitted(let p) = self.uiStatus {
+                AutoLoginLog.write("Post-submit verification timed out for \(p.displayName)")
+                self.tearDownWebView()
+                self.uiStatus = .needsManualAction(
+                    provider: p,
+                    reason: "\(p.displayName) sign-in did not complete — check credentials or open the login page."
+                )
+            }
         }
     }
 
@@ -469,27 +503,7 @@ final class CaptiveAutoLoginManager: NSObject, ObservableObject, WKNavigationDel
             case .submitted:
                 didSubmitInCurrentRun = true
                 uiStatus = .submitted(provider)
-                timeoutTask?.cancel()
-                timeoutTask = Task { [weak self] in
-                    for delayNs in [1_500_000_000 as UInt64, 3_000_000_000, 4_000_000_000, 5_000_000_000] {
-                        try? await Task.sleep(nanoseconds: delayNs)
-                        guard !Task.isCancelled, let self else { return }
-                        if case .submitted = self.uiStatus {
-                            self.onTriggerReprobe()
-                        } else {
-                            return
-                        }
-                    }
-                    guard !Task.isCancelled, let self else { return }
-                    if case .submitted(let p) = self.uiStatus {
-                        AutoLoginLog.write("Post-submit verification timed out for \(p.displayName)")
-                        self.tearDownWebView()
-                        self.uiStatus = .needsManualAction(
-                            provider: p,
-                            reason: "\(p.displayName) sign-in did not complete — check credentials or open the login page."
-                        )
-                    }
-                }
+                schedulePostSubmitVerification(for: provider)
 
             case .captchaDetected:
                 tearDownWebView()

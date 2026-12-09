@@ -1,90 +1,190 @@
 import Foundation
 import AppKit
+import ServiceManagement
 import WiFiChillShieldCore
 
+enum BuiltInHelperStatus: Equatable, Sendable {
+    case enabled
+    case requiresApproval
+    case notRegistered
+    case notFound
+}
+
 enum HelperInstallerError: Error, LocalizedError {
-    case daemonBinaryNotFound
+    case bundleNotInstalledInApp
     case authorizationCancelled
     case scriptFailed(String)
+    case registrationFailed(String)
 
     var errorDescription: String? {
         switch self {
-        case .daemonBinaryNotFound:
-            return "Could not locate bundled wifichillshieldd binary inside WiFi Chill Shield.app."
+        case .bundleNotInstalledInApp:
+            return "Run WiFi Chill Shield.app from /Applications to enable the built-in helper."
         case .authorizationCancelled:
             return "Administrator authorization was cancelled."
         case .scriptFailed(let detail):
+            return detail
+        case .registrationFailed(let detail):
             return detail
         }
     }
 }
 
-/// Installs and uninstalls the privileged LaunchDaemon (`wifichillshieldd`) via a one-time
-/// native macOS administrator authorization dialog.
+/// Manages the built-in LaunchDaemon (`SMAppService.daemon`) bundled directly inside
+/// `WiFi Chill Shield.app/Contents/Library/LaunchDaemons/com.wifichillshield.helper.plist`,
+/// plus one-time cleanup of any legacy external `/Library/LaunchDaemons` helper.
 enum HelperInstaller {
-    static func isHelperInstalled() -> Bool {
-        FileManager.default.fileExists(atPath: WiFiChillShieldConstants.launchDaemonPlistPath) &&
-        FileManager.default.fileExists(atPath: WiFiChillShieldConstants.daemonInstallPath)
+    private static let legacyWiFiChillPlist = WiFiChillShieldConstants.launchDaemonPlistPath
+    private static let legacyDNSChangerPlist = "/Library/LaunchDaemons/com.dnschanger.daemon.plist"
+    private static let userDisabledDefaultsKey = "com.wifichillshield.app.userDisabledBuiltInHelper"
+
+    static var isUserDisabledBuiltInHelper: Bool {
+        get { UserDefaults.standard.bool(forKey: userDisabledDefaultsKey) }
+        set { UserDefaults.standard.set(newValue, forKey: userDisabledDefaultsKey) }
     }
 
-    static func locateBundledDaemonBinary() -> URL? {
-        let fm = FileManager.default
-        // 1. Standard .app bundle location: Contents/Library/HelperTools/wifichillshieldd
-        let helperURL = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/Library/HelperTools/wifichillshieldd")
-        if fm.isExecutableFile(atPath: helperURL.path) {
-            return helperURL
+    private static var daemonService: SMAppService {
+        SMAppService.daemon(plistName: WiFiChillShieldConstants.daemonPlistName)
+    }
+
+    static func builtInStatus() -> BuiltInHelperStatus {
+        switch daemonService.status {
+        case .enabled:
+            return .enabled
+        case .requiresApproval:
+            return .requiresApproval
+        case .notRegistered:
+            return .notRegistered
+        case .notFound:
+            return .notFound
+        @unknown default:
+            return .notFound
         }
-        // 2. Sibling binary fallback (for `swift run` during local development)
-        if let execURL = Bundle.main.executableURL {
-            let sibling = execURL.deletingLastPathComponent().appendingPathComponent("wifichillshieldd")
-            if fm.isExecutableFile(atPath: sibling.path) {
-                return sibling
+    }
+
+    static func hasLegacyExternalHelper() -> Bool {
+        let fm = FileManager.default
+        return fm.fileExists(atPath: legacyWiFiChillPlist) || fm.fileExists(atPath: legacyDNSChangerPlist)
+    }
+
+    static func isHelperInstalled() -> Bool {
+        let status = builtInStatus()
+        return status == .enabled || status == .requiresApproval || hasLegacyExternalHelper()
+    }
+
+    /// Registers the built-in `SMAppService.daemon` bundled inside `WiFi Chill Shield.app`.
+    /// Returns the resulting status (`.enabled` or `.requiresApproval`).
+    @discardableResult
+    static func registerBuiltInHelper() throws -> BuiltInHelperStatus {
+        guard Bundle.main.bundleURL.pathExtension == "app" else {
+            throw HelperInstallerError.bundleNotInstalledInApp
+        }
+
+        isUserDisabledBuiltInHelper = false
+        let service = daemonService
+        do {
+            try service.register()
+        } catch {
+            // macOS often throws Operation Not Permitted while transitioning status to `.requiresApproval`
+            let current = builtInStatus()
+            if current == .enabled || current == .requiresApproval {
+                return current
+            }
+            throw HelperInstallerError.registrationFailed(error.localizedDescription)
+        }
+        return builtInStatus()
+    }
+
+    /// Re-registers the built-in helper if it is already marked `.enabled` yet not running,
+    /// or performs a normal first-time registration otherwise. Automatically retries transient
+    /// `EPERM` ("Operation not permitted") errors while `backgroundtaskmanagementd` settles after unregister.
+    @discardableResult
+    static func ensureRegisteredBuiltInHelper() async throws -> BuiltInHelperStatus {
+        guard Bundle.main.bundleURL.pathExtension == "app" else {
+            throw HelperInstallerError.bundleNotInstalledInApp
+        }
+
+        isUserDisabledBuiltInHelper = false
+        let didUnregisterFirst = (builtInStatus() == .enabled)
+        if didUnregisterFirst {
+            try? await unregisterBuiltInHelper(markUserDisabled: false)
+            try? await Task.sleep(nanoseconds: 700_000_000)
+        }
+
+        let retryDelaysNs: [UInt64] = [800_000_000, 1_200_000_000, 1_800_000_000]
+        var lastError: Error?
+
+        for attempt in 0...retryDelaysNs.count {
+            do {
+                return try registerBuiltInHelper()
+            } catch {
+                lastError = error
+                let current = builtInStatus()
+                if current == .enabled || current == .requiresApproval {
+                    return current
+                }
+                guard attempt < retryDelaysNs.count, isTransientRegistrationError(error) else {
+                    throw error
+                }
+                try? await Task.sleep(nanoseconds: retryDelaysNs[attempt])
             }
         }
-        return nil
+
+        throw lastError ?? HelperInstallerError.registrationFailed("Failed to register built-in helper.")
     }
 
-    static func installShellScript(sourceBinaryPath: String, sourcePlistPath: String) -> String {
-        let srcBin = shellQuoted(sourceBinaryPath)
-        let dstDir = shellQuoted(WiFiChillShieldConstants.supportDirectory)
-        let dstBin = shellQuoted(WiFiChillShieldConstants.daemonInstallPath)
-        let srcPlist = shellQuoted(sourcePlistPath)
-        let dstPlist = shellQuoted(WiFiChillShieldConstants.launchDaemonPlistPath)
-        let label = shellQuoted(WiFiChillShieldConstants.daemonLabel)
-
-        return """
-        #!/bin/bash
-        set -euo pipefail
-        /bin/mkdir -p \(dstDir)
-        /bin/launchctl bootout system/com.dnschanger.daemon 2>/dev/null || true
-        /bin/rm -f /Library/LaunchDaemons/com.dnschanger.daemon.plist /var/run/dnschangerd.sock
-        /bin/rm -rf '/Library/Application Support/DNSChanger'
-        /bin/launchctl bootout system/\(label) 2>/dev/null || true
-        /bin/cp -f \(srcBin) \(dstBin)
-        /usr/sbin/chown root:wheel \(dstBin)
-        /bin/chmod 755 \(dstBin)
-        /bin/cp -f \(srcPlist) \(dstPlist)
-        /usr/sbin/chown root:wheel \(dstPlist)
-        /bin/chmod 644 \(dstPlist)
-        /bin/launchctl bootstrap system \(dstPlist)
-        /bin/launchctl kickstart -k system/\(label)
-        """
+    static func isTransientRegistrationError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(EPERM) {
+            return true
+        }
+        let desc = error.localizedDescription.lowercased()
+        return desc.contains("operation not permitted")
     }
 
-    static func uninstallShellScript() -> String {
-        let dstDir = shellQuoted(WiFiChillShieldConstants.supportDirectory)
-        let dstPlist = shellQuoted(WiFiChillShieldConstants.launchDaemonPlistPath)
-        let label = shellQuoted(WiFiChillShieldConstants.daemonLabel)
+    /// Unregisters the built-in `SMAppService.daemon` (no admin password AppleScript needed).
+    static func unregisterBuiltInHelper(markUserDisabled: Bool = true) async throws {
+        if markUserDisabled {
+            isUserDisabledBuiltInHelper = true
+        }
+        try await daemonService.unregister()
+    }
+
+    /// Opens macOS System Settings directly to General → Login Items & Extensions.
+    static func openLoginItemsSettings() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
+
+    /// Removes any legacy `/Library/LaunchDaemons` plist from earlier versions so it does not
+    /// collide with the built-in `SMAppService.daemon` on port 53, then registers the built-in helper.
+    @discardableResult
+    static func migrateFromLegacyHelper() throws -> BuiltInHelperStatus {
+        if hasLegacyExternalHelper() {
+            try runWithAdminPrivileges(removeLegacyExternalHelperScript())
+        }
+        return try registerBuiltInHelper()
+    }
+
+    /// Removes legacy external helper files and restores DHCP DNS if still pointing to 127.0.0.1.
+    static func removeLegacyExternalHelper() throws {
+        try runWithAdminPrivileges(removeLegacyExternalHelperScript())
+    }
+
+    static func removeLegacyExternalHelperScript() -> String {
+        let dstPlist = shellQuoted(legacyWiFiChillPlist)
+        let oldPlist = shellQuoted(legacyDNSChangerPlist)
+        let legacyLabel = shellQuoted(WiFiChillShieldConstants.legacyDaemonLabel)
         let sock = shellQuoted(WiFiChillShieldConstants.socketPath)
+        let oldBin = shellQuoted(WiFiChillShieldConstants.daemonInstallPath)
 
         return """
         #!/bin/bash
         set -euo pipefail
-        /bin/launchctl bootout system/\(label) 2>/dev/null || true
+        /bin/launchctl bootout system/\(legacyLabel) 2>/dev/null || true
+        /bin/launchctl bootout system/com.dnschanger.daemon 2>/dev/null || true
         /bin/sleep 0.4
-        /bin/rm -f \(dstPlist) \(sock)
-        /bin/rm -rf \(dstDir)
+        /bin/rm -f \(dstPlist) \(oldPlist) \(sock) /var/run/dnschangerd.sock \(oldBin)
+        /bin/rm -rf '/Library/Application Support/DNSChanger'
         /usr/sbin/networksetup -listallnetworkservices | /usr/bin/tail -n +2 | while IFS= read -r svc; do
             case "$svc" in
                 \\**) continue ;;
@@ -99,30 +199,36 @@ enum HelperInstaller {
         """
     }
 
-    static func installHelper() throws {
-        guard let sourceBinary = locateBundledDaemonBinary() else {
-            throw HelperInstallerError.daemonBinaryNotFound
-        }
-
-        let plistContent = launchDaemonPlistXML()
-        let tempPlist = FileManager.default.temporaryDirectory
-            .appendingPathComponent("com.wifichillshield.daemon.\(UUID().uuidString).plist")
-        try plistContent.write(to: tempPlist, atomically: true, encoding: .utf8)
-        defer { try? FileManager.default.removeItem(at: tempPlist) }
-
-        let shellScript = installShellScript(sourceBinaryPath: sourceBinary.path, sourcePlistPath: tempPlist.path)
-        try runWithAdminPrivileges(shellScript)
-    }
-
-    static func uninstallHelper() throws {
-        // Bootout daemon (triggers SIGTERM -> DNS + IPv6 restore), and defensively restore any 127.0.0.1 DNS.
-        let shellScript = uninstallShellScript()
-        try runWithAdminPrivileges(shellScript)
+    static func launchDaemonPlistXML() -> String {
+        """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>Label</key>
+            <string>\(WiFiChillShieldConstants.daemonLabel)</string>
+            <key>BundleProgram</key>
+            <string>\(WiFiChillShieldConstants.daemonBundleProgram)</string>
+            <key>RunAtLoad</key>
+            <true/>
+            <key>KeepAlive</key>
+            <true/>
+            <key>StandardOutPath</key>
+            <string>\(WiFiChillShieldConstants.logPath)</string>
+            <key>StandardErrorPath</key>
+            <string>\(WiFiChillShieldConstants.logPath)</string>
+            <key>ProcessType</key>
+            <string>Interactive</string>
+            <key>AssociatedBundleIdentifiers</key>
+            <array>
+                <string>\(WiFiChillShieldConstants.appBundleID)</string>
+            </array>
+        </dict>
+        </plist>
+        """
     }
 
     private static func runWithAdminPrivileges(_ shellScript: String) throws {
-        // Write script to a temporary file and invoke /bin/bash directly to avoid
-        // AppleScript newline/semicolon escaping issues with multi-line shell syntax.
         let tempScript = FileManager.default.temporaryDirectory
             .appendingPathComponent("wifichillshield-helper-\(UUID().uuidString).sh")
         try shellScript.write(to: tempScript, atomically: true, encoding: .utf8)
@@ -153,32 +259,5 @@ enum HelperInstaller {
 
     private static func shellQuoted(_ path: String) -> String {
         "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
-    static func launchDaemonPlistXML() -> String {
-        """
-        <?xml version="1.0" encoding="UTF-8"?>
-        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-        <plist version="1.0">
-        <dict>
-            <key>Label</key>
-            <string>\(WiFiChillShieldConstants.daemonLabel)</string>
-            <key>ProgramArguments</key>
-            <array>
-                <string>\(WiFiChillShieldConstants.daemonInstallPath)</string>
-            </array>
-            <key>RunAtLoad</key>
-            <true/>
-            <key>KeepAlive</key>
-            <true/>
-            <key>StandardOutPath</key>
-            <string>\(WiFiChillShieldConstants.logPath)</string>
-            <key>StandardErrorPath</key>
-            <string>\(WiFiChillShieldConstants.logPath)</string>
-            <key>ProcessType</key>
-            <string>Interactive</string>
-        </dict>
-        </plist>
-        """
     }
 }

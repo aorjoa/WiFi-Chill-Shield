@@ -188,6 +188,16 @@ actor DaemonRunner {
             _ = stateMachine.handle(.networkSnapshotUpdated(latest))
             await handleEvent(.resumeFromAppLaunch)
             reply(.status(makeStatus()))
+
+        case .reloadDaemon:
+            DaemonLog.info("Received reloadDaemon — shutting down cleanly so launchd respawns updated bundle binary")
+            reply(.ack(ok: true, message: "Reloading daemon"))
+            // Allow ack to flush before exiting so launchd KeepAlive immediately starts the updated binary
+            Task.detached { [weak self] in
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                await self?.shutdownAndRestore()
+                exit(0)
+            }
         }
     }
 
@@ -289,14 +299,16 @@ actor DaemonRunner {
         generation: UInt64
     ) async {
         guard generation == probeGeneration else { return }
-        if result == .clear, snapshot.captiveState.indicatesCaptivePortal {
-            // Scoped HTTP probe confirmed `captive.apple.com` returned 200 Success while macOS still
-            // held the interface in Captive Isolation: officially mark the portal online so all apps
-            // and 1.1.1.1 DoH gain unscoped routing immediately.
+        let stageNotOnline = snapshot.captiveState.stage?.lowercased() != "online"
+        let wasWaitingCaptive = stateMachine.state == .captivePortalWaiting
+        if result == .clear, (snapshot.captiveState.indicatesCaptivePortal || wasWaitingCaptive || stageNotOnline) {
+            // Scoped HTTP probe confirmed `captive.apple.com` returned 200 Success while macOS had not
+            // yet marked the interface Online: officially call CNMarkPortalOnline and reset DoH sockets
+            // so macOS releases Captive Isolation immediately for all apps and 1.1.1.1 DoH.
             let bsd = snapshot.activeServices.first(where: \.isWiFi)?.bsdInterface ?? snapshot.primaryInterface ?? "en0"
             networkController.markPortalOnline(interface: bsd)
-            // Brief settle pause so macOS applies the online route before DoH verification runs
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            await dohClient.resetConnections()
+            try? await Task.sleep(nanoseconds: 600_000_000)
             guard generation == probeGeneration else { return }
         }
         await handleEvent(.captiveProbeCompleted(result))
@@ -314,6 +326,10 @@ actor DaemonRunner {
         guard generation == probeGeneration else { return }
         if let endpoint {
             currentEndpoint = endpoint
+        }
+        if !success {
+            DaemonLog.error("DoH verification failed: \(error ?? "unknown error")")
+            await dohClient.resetConnections()
         }
         await handleEvent(.dohVerifyCompleted(success: success, errorMessage: error))
     }

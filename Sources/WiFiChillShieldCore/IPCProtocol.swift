@@ -2,7 +2,10 @@ import Foundation
 
 public enum WiFiChillShieldConstants {
     public static let appBundleID = "com.wifichillshield.app"
-    public static let daemonLabel = "com.wifichillshield.daemon"
+    public static let daemonLabel = "com.wifichillshield.helper"
+    public static let daemonPlistName = "com.wifichillshield.helper.plist"
+    public static let daemonBundleProgram = "Contents/Library/HelperTools/wifichillshieldd"
+    public static let legacyDaemonLabel = "com.wifichillshield.daemon"
     public static let socketPath = "/var/run/wifichillshieldd.sock"
     public static let supportDirectory = "/Library/Application Support/WiFiChillShield"
     public static let daemonInstallPath = "/Library/Application Support/WiFiChillShield/wifichillshieldd"
@@ -11,7 +14,7 @@ public enum WiFiChillShieldConstants {
     public static let managedIPv6Path = "/Library/Application Support/WiFiChillShield/managed-ipv6.json"
     public static let configPath = "/Library/Application Support/WiFiChillShield/config.json"
     public static let logPath = "/var/log/wifichillshieldd.log"
-    public static let daemonVersion = "1.3.0"
+    public static let daemonVersion = "1.5.0"
     public static let primaryDoHEndpoint = "https://1.1.1.1/dns-query"
     public static let secondaryDoHEndpoint = "https://1.0.0.1/dns-query"
     public static let captiveProbeURL = "http://captive.apple.com/hotspot-detect.html"
@@ -126,6 +129,7 @@ public enum DaemonCommand: Codable, Equatable, Sendable {
     case forceReprobe
     case restoreAndPauseForQuit
     case resumeFromAppLaunch
+    case reloadDaemon
 }
 
 public enum DaemonMessage: Codable, Equatable, Sendable {

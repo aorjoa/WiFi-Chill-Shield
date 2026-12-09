@@ -19,20 +19,23 @@ if [[ ! -x "$APP_BIN" ]] || [[ ! -x "$DAEMON_BIN" ]]; then
     exit 1
 fi
 
-echo "==> Assembling $APP_BUNDLE..."
+echo "==> Assembling $APP_BUNDLE (with built-in SMAppService LaunchDaemon)..."
 rm -rf "$APP_BUNDLE" "$BUILD_DIR/DNSChanger.app"
 mkdir -p \
     "$APP_BUNDLE/Contents/MacOS" \
     "$APP_BUNDLE/Contents/Library/HelperTools" \
+    "$APP_BUNDLE/Contents/Library/LaunchDaemons" \
     "$APP_BUNDLE/Contents/Resources"
 
 cp "$APP_BIN" "$APP_BUNDLE/Contents/MacOS/WiFiChillShield"
 cp "$DAEMON_BIN" "$APP_BUNDLE/Contents/Library/HelperTools/wifichillshieldd"
 cp "$ROOT_DIR/Resources/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
-cp "$ROOT_DIR/Resources/com.wifichillshield.daemon.plist" "$APP_BUNDLE/Contents/Resources/com.wifichillshield.daemon.plist"
+# SMAppService.daemon loads its plist directly from Contents/Library/LaunchDaemons/
+cp "$ROOT_DIR/Resources/com.wifichillshield.helper.plist" "$APP_BUNDLE/Contents/Library/LaunchDaemons/com.wifichillshield.helper.plist"
 chmod 755 "$APP_BUNDLE/Contents/MacOS/WiFiChillShield" "$APP_BUNDLE/Contents/Library/HelperTools/wifichillshieldd"
+chmod 644 "$APP_BUNDLE/Contents/Library/LaunchDaemons/com.wifichillshield.helper.plist"
 
-# Sign with an available Apple Development identity if present; otherwise fall back to ad-hoc signing.
+# Sign inner helper first, then outer .app bundle (required for SMAppService.daemon)
 SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
 if [[ -z "$SIGN_IDENTITY" ]]; then
     SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development|Developer ID Application/{print $2; exit}' || true)"
@@ -40,11 +43,11 @@ fi
 
 if [[ -n "$SIGN_IDENTITY" ]]; then
     echo "==> Code-signing with identity: $SIGN_IDENTITY"
-    codesign --force --options runtime --sign "$SIGN_IDENTITY" "$APP_BUNDLE/Contents/Library/HelperTools/wifichillshieldd"
+    codesign --force --options runtime --identifier com.wifichillshield.helper --sign "$SIGN_IDENTITY" "$APP_BUNDLE/Contents/Library/HelperTools/wifichillshieldd"
     codesign --force --options runtime --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
 else
     echo "==> Code-signing ad-hoc (-)"
-    codesign --force --sign - "$APP_BUNDLE/Contents/Library/HelperTools/wifichillshieldd"
+    codesign --force --identifier com.wifichillshield.helper --sign - "$APP_BUNDLE/Contents/Library/HelperTools/wifichillshieldd"
     codesign --force --sign - "$APP_BUNDLE"
 fi
 

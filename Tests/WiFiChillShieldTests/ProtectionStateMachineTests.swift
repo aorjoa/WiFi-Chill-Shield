@@ -63,15 +63,16 @@ final class ProtectionStateMachineTests: XCTestCase {
         XCTAssertEqual(a1, [.cancelTimers, .scheduleCaptiveReprobe(seconds: 2.0)])
         XCTAssertFalse(a1.contains(.applySecureDNS))
 
-        // User completes login; next probe is clear -> verify DoH
+        // User completes login; next probe is clear -> verify DoH (portal URL preserved until DoH succeeds)
         let a2 = sm.handle(.captiveProbeCompleted(.clear))
         XCTAssertEqual(sm.state, .verifyingDoH)
-        XCTAssertNil(sm.captivePortalURL)
+        XCTAssertEqual(sm.captivePortalURL, "http://hotel.local/login")
         XCTAssertEqual(a2, [.cancelTimers, .runDoHVerification])
 
-        // DoH verified -> secure DNS active
+        // DoH verified -> secure DNS active & portal URL cleared
         let a3 = sm.handle(.dohVerifyCompleted(success: true, errorMessage: nil))
         XCTAssertEqual(sm.state, .secureDNSActive)
+        XCTAssertNil(sm.captivePortalURL)
         XCTAssertTrue(a3.contains(.applySecureDNS))
     }
 

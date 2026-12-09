@@ -5,7 +5,8 @@ echo "==> Stopping WiFi Chill Shield.app..."
 pkill -x WiFiChillShield 2>/dev/null || true
 pkill -x DNSChanger 2>/dev/null || true
 
-echo "==> Unloading and removing background helper daemon (requires sudo)..."
+echo "==> Unloading built-in and any legacy background helper daemons (requires sudo)..."
+sudo launchctl bootout system/com.wifichillshield.helper 2>/dev/null || true
 sudo launchctl bootout system/com.wifichillshield.daemon 2>/dev/null || true
 sudo launchctl bootout system/com.dnschanger.daemon 2>/dev/null || true
 sudo rm -f \

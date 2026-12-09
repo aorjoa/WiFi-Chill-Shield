@@ -8,6 +8,7 @@ struct MenuPopoverView: View {
     @ObservedObject var autoLoginStore: CaptiveAutoLoginStore
     @ObservedObject var autoLoginManager: CaptiveAutoLoginManager
     let onSettingsVisibilityChanged: (Bool) -> Void
+    let onOpenCaptivePortal: (String?, String?) -> Void
     let onQuit: () -> Void
 
     @State private var showingSettings = false
@@ -46,8 +47,11 @@ struct MenuPopoverView: View {
                 helperSetupSection
                 Divider()
             } else {
-                if ipcClient.status.daemonVersion != WiFiChillShieldConstants.daemonVersion {
-                    helperUpdateSection
+                if ipcClient.hasLegacyExternalHelper {
+                    legacyMigrationSection
+                    Divider()
+                } else if ipcClient.status.daemonVersion != WiFiChillShieldConstants.daemonVersion {
+                    helperReloadSection
                     Divider()
                 }
                 controlsSection
@@ -125,48 +129,87 @@ struct MenuPopoverView: View {
 
     private var helperSetupSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(ipcClient.helperInstalled ? "Background Helper Not Responding" : "One-Time Helper Setup Required")
-                .font(.subheadline.weight(.semibold))
-            Text("Install the background helper daemon so WiFi Chill Shield can encrypt DNS via 1.1.1.1 DoH and switch around captive portals automatically without password prompts.")
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            if ipcClient.hasLegacyExternalHelper {
+                Text("Switch to Built-In Helper")
+                    .font(.subheadline.weight(.semibold))
+                Text("Remove the older /Library helper and enable the built-in WiFi Chill Shield helper for zero-prompt future updates.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
-            Button {
-                installHelperAction()
-            } label: {
-                HStack {
-                    if isInstallingHelper {
-                        ProgressView()
-                            .controlSize(.small)
+                Button {
+                    migrateToBuiltInHelperAction()
+                } label: {
+                    HStack {
+                        if isInstallingHelper {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                        Text("Switch to Built-In Helper…")
                     }
-                    Text(ipcClient.helperInstalled ? "Reinstall Background Helper…" : "Install Background Helper…")
+                    .frame(maxWidth: .infinity)
                 }
-                .frame(maxWidth: .infinity)
+                .buttonStyle(.borderedProminent)
+                .disabled(isInstallingHelper)
+            } else if ipcClient.builtInHelperStatus == .requiresApproval {
+                Text("Approve Built-In Helper")
+                    .font(.subheadline.weight(.semibold))
+                Text("Enable WiFi Chill Shield in System Settings → General → Login Items & Extensions so it can manage encrypted 1.1.1.1 DNS silently.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Button {
+                    HelperInstaller.openLoginItemsSettings()
+                } label: {
+                    Label("Open Login Items Settings…", systemImage: "gear")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+            } else {
+                Text(ipcClient.builtInHelperStatus == .enabled ? "Starting Built-In Helper…" : "Enable Built-In Helper")
+                    .font(.subheadline.weight(.semibold))
+                Text("WiFi Chill Shield includes a built-in helper inside the app bundle. Enable it once to encrypt DNS via 1.1.1.1 DoH with no repeated password prompts.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Button {
+                    enableBuiltInHelperAction()
+                } label: {
+                    HStack {
+                        if isInstallingHelper {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                        Text("Enable Built-In Helper")
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(isInstallingHelper)
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(isInstallingHelper)
         }
     }
 
-    private var helperUpdateSection: some View {
+    private var legacyMigrationSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Helper Update Available (v\(ipcClient.status.daemonVersion) → v\(WiFiChillShieldConstants.daemonVersion))")
+            Text("Built-In Helper Available")
                 .font(.caption.weight(.semibold))
                 .foregroundColor(.orange)
-            Text("Update the background helper so all new features (such as Disable IPv6) work properly.")
+            Text("Switch from the older /Library helper to the built-in app helper so future updates require zero password prompts.")
                 .font(.caption2)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             Button {
-                installHelperAction()
+                migrateToBuiltInHelperAction()
             } label: {
                 HStack {
                     if isInstallingHelper {
                         ProgressView()
                             .controlSize(.small)
                     }
-                    Text("Update Background Helper…")
+                    Text("Switch to Built-In Helper…")
                 }
                 .frame(maxWidth: .infinity)
             }
@@ -174,6 +217,23 @@ struct MenuPopoverView: View {
             .tint(.orange)
             .controlSize(.small)
             .disabled(isInstallingHelper)
+        }
+    }
+
+    private var helperReloadSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Reloading Built-In Helper (v\(ipcClient.status.daemonVersion) → v\(WiFiChillShieldConstants.daemonVersion))")
+                .font(.caption.weight(.semibold))
+                .foregroundColor(.orange)
+            Button {
+                ipcClient.reloadDaemon()
+            } label: {
+                Text("Reload Built-In Helper")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.orange)
+            .controlSize(.small)
         }
     }
 
@@ -397,9 +457,9 @@ struct MenuPopoverView: View {
         HStack {
             if ipcClient.helperInstalled {
                 if showingUninstallConfirmation {
-                    Button("Confirm Uninstall", role: .destructive) {
+                    Button("Confirm Disable", role: .destructive) {
                         showingUninstallConfirmation = false
-                        uninstallHelperAction()
+                        disableHelperAction()
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -410,7 +470,7 @@ struct MenuPopoverView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 } else {
-                    Button("Uninstall Helper…") {
+                    Button("Disable Helper…") {
                         showingUninstallConfirmation = true
                     }
                     .buttonStyle(.plain)
@@ -492,15 +552,40 @@ struct MenuPopoverView: View {
 
     // MARK: - Actions
 
-    private func installHelperAction() {
+    private func enableBuiltInHelperAction() {
+        actionError = nil
+        isInstallingHelper = true
+        Task { @MainActor in
+            do {
+                let status = try await HelperInstaller.ensureRegisteredBuiltInHelper()
+                isInstallingHelper = false
+                ipcClient.refreshHelperInstalledStatus()
+                if status == .requiresApproval {
+                    HelperInstaller.openLoginItemsSettings()
+                } else {
+                    ipcClient.reconnectNow()
+                }
+            } catch {
+                isInstallingHelper = false
+                actionError = error.localizedDescription
+            }
+        }
+    }
+
+    private func migrateToBuiltInHelperAction() {
         actionError = nil
         isInstallingHelper = true
         Task.detached {
             do {
-                try HelperInstaller.installHelper()
+                let status = try HelperInstaller.migrateFromLegacyHelper()
                 await MainActor.run {
                     isInstallingHelper = false
-                    ipcClient.reconnectNow()
+                    ipcClient.refreshHelperInstalledStatus()
+                    if status == .requiresApproval {
+                        HelperInstaller.openLoginItemsSettings()
+                    } else {
+                        ipcClient.reconnectNow()
+                    }
                 }
             } catch {
                 await MainActor.run {
@@ -511,29 +596,31 @@ struct MenuPopoverView: View {
         }
     }
 
-    private func uninstallHelperAction() {
+    private func disableHelperAction() {
         actionError = nil
         isInstallingHelper = true
-        Task.detached {
+        Task { @MainActor in
             do {
-                try HelperInstaller.uninstallHelper()
-                await MainActor.run {
-                    isInstallingHelper = false
-                    ipcClient.reconnectNow()
+                if ipcClient.hasLegacyExternalHelper {
+                    try await Task.detached {
+                        try HelperInstaller.removeLegacyExternalHelper()
+                    }.value
                 }
+                if HelperInstaller.builtInStatus() == .enabled || HelperInstaller.builtInStatus() == .requiresApproval {
+                    try await HelperInstaller.unregisterBuiltInHelper()
+                }
+                isInstallingHelper = false
+                ipcClient.reconnectNow()
             } catch {
-                await MainActor.run {
-                    isInstallingHelper = false
-                    actionError = error.localizedDescription
-                }
+                isInstallingHelper = false
+                actionError = error.localizedDescription
             }
         }
     }
 
     private func openCaptivePortalPage() {
-        let urlString = ipcClient.status.captivePortalURL ?? WiFiChillShieldConstants.captiveProbeURL
-        if let url = URL(string: urlString) {
-            NSWorkspace.shared.open(url)
-        }
+        let wifiIface = ipcClient.status.activeServices.first(where: \.isWiFi)?.bsdInterface
+            ?? ipcClient.status.primaryInterface
+        onOpenCaptivePortal(ipcClient.status.captivePortalURL, wifiIface)
     }
 }

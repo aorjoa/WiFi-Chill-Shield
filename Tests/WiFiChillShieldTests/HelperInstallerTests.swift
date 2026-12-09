@@ -3,7 +3,7 @@ import XCTest
 @testable import WiFiChillShieldCore
 
 final class HelperInstallerTests: XCTestCase {
-    func testLaunchDaemonPlistIsValidXMLWithExpectedKeys() throws {
+    func testLaunchDaemonPlistUsesBundleProgramAndAssociatedBundleIdentifiers() throws {
         let xml = HelperInstaller.launchDaemonPlistXML()
         let data = Data(xml.utf8)
         let plist = try XCTUnwrap(
@@ -11,22 +11,35 @@ final class HelperInstallerTests: XCTestCase {
         )
 
         XCTAssertEqual(plist["Label"] as? String, WiFiChillShieldConstants.daemonLabel)
-        XCTAssertEqual(plist["ProgramArguments"] as? [String], [WiFiChillShieldConstants.daemonInstallPath])
+        XCTAssertNotEqual(
+            WiFiChillShieldConstants.daemonLabel,
+            WiFiChillShieldConstants.legacyDaemonLabel,
+            "Built-in SMAppService daemon label must differ from legacy /Library/LaunchDaemons label to avoid BTM collision"
+        )
+        XCTAssertEqual(plist["BundleProgram"] as? String, WiFiChillShieldConstants.daemonBundleProgram)
+        XCTAssertEqual(plist["AssociatedBundleIdentifiers"] as? [String], [WiFiChillShieldConstants.appBundleID])
         XCTAssertEqual(plist["RunAtLoad"] as? Bool, true)
         XCTAssertEqual(plist["KeepAlive"] as? Bool, true)
         XCTAssertEqual(plist["StandardOutPath"] as? String, WiFiChillShieldConstants.logPath)
         XCTAssertEqual(plist["StandardErrorPath"] as? String, WiFiChillShieldConstants.logPath)
     }
 
-    func testInstallAndUninstallScriptsPassBashSyntaxCheck() throws {
-        let installScript = HelperInstaller.installShellScript(
-            sourceBinaryPath: "/Applications/My DNS's App/WiFi Chill Shield.app/Contents/Library/HelperTools/wifichillshieldd",
-            sourcePlistPath: "/tmp/test daemon's.plist"
-        )
-        try assertValidBashSyntax(installScript, label: "installShellScript")
+    func testRemoveLegacyExternalHelperScriptPassesBashSyntaxCheck() throws {
+        let script = HelperInstaller.removeLegacyExternalHelperScript()
+        try assertValidBashSyntax(script, label: "removeLegacyExternalHelperScript")
+    }
 
-        let uninstallScript = HelperInstaller.uninstallShellScript()
-        try assertValidBashSyntax(uninstallScript, label: "uninstallShellScript")
+    func testTransientRegistrationErrorDetection() {
+        let posixEperm = NSError(domain: NSPOSIXErrorDomain, code: Int(EPERM))
+        XCTAssertTrue(HelperInstaller.isTransientRegistrationError(posixEperm))
+
+        let wrapped = HelperInstallerError.registrationFailed(
+            "The operation couldn't be completed. Operation not permitted"
+        )
+        XCTAssertTrue(HelperInstaller.isTransientRegistrationError(wrapped))
+
+        let nonTransient = HelperInstallerError.registrationFailed("Invalid plist format")
+        XCTAssertFalse(HelperInstaller.isTransientRegistrationError(nonTransient))
     }
 
     private func assertValidBashSyntax(_ script: String, label: String) throws {

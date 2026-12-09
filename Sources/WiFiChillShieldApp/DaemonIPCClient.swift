@@ -8,9 +8,12 @@ final class DaemonIPCClient: ObservableObject {
     @Published private(set) var status: DaemonStatus = DaemonStatus(state: .pausedLocalDNS, isEnabled: false)
     @Published private(set) var isConnected: Bool = false
     @Published private(set) var helperInstalled: Bool = false
+    @Published private(set) var builtInHelperStatus: BuiltInHelperStatus = .notRegistered
+    @Published private(set) var hasLegacyExternalHelper: Bool = false
 
     private let socketPath: String
     private let ioQueue = DispatchQueue(label: "com.wifichillshield.app.ipc-client", qos: .userInitiated)
+    private var didAttemptAutoReload = false
 
     // Accessed only on ioQueue
     nonisolated(unsafe) private var socketFD: Int32 = -1
@@ -21,7 +24,11 @@ final class DaemonIPCClient: ObservableObject {
 
     init(socketPath: String = WiFiChillShieldConstants.socketPath) {
         self.socketPath = socketPath
-        self.helperInstalled = HelperInstaller.isHelperInstalled()
+        let status = HelperInstaller.builtInStatus()
+        let legacy = HelperInstaller.hasLegacyExternalHelper()
+        self.builtInHelperStatus = status
+        self.hasLegacyExternalHelper = legacy
+        self.helperInstalled = status == .enabled || status == .requiresApproval || legacy
     }
 
     func start() {
@@ -42,7 +49,11 @@ final class DaemonIPCClient: ObservableObject {
     }
 
     func refreshHelperInstalledStatus() {
-        helperInstalled = HelperInstaller.isHelperInstalled()
+        let status = HelperInstaller.builtInStatus()
+        let legacy = HelperInstaller.hasLegacyExternalHelper()
+        builtInHelperStatus = status
+        hasLegacyExternalHelper = legacy
+        helperInstalled = status == .enabled || status == .requiresApproval || legacy
     }
 
     func setEnabled(_ enabled: Bool) {
@@ -55,6 +66,10 @@ final class DaemonIPCClient: ObservableObject {
 
     func forceReprobe() {
         sendCommand(.forceReprobe)
+    }
+
+    func reloadDaemon() {
+        sendCommand(.reloadDaemon)
     }
 
     /// Synchronously requests the daemon to restore local DHCP DNS before the menu bar app quits.
@@ -134,7 +149,7 @@ final class DaemonIPCClient: ObservableObject {
             Darwin.close(fd)
             Task { @MainActor [weak self] in
                 self?.isConnected = false
-                self?.helperInstalled = HelperInstaller.isHelperInstalled()
+                self?.refreshHelperInstalledStatus()
             }
             scheduleReconnectOnIOQueue()
             return
@@ -160,7 +175,7 @@ final class DaemonIPCClient: ObservableObject {
 
         Task { @MainActor [weak self] in
             self?.isConnected = true
-            self?.helperInstalled = true
+            self?.refreshHelperInstalledStatus()
         }
 
         // On initial app launch, notify daemon to resume if user had not explicitly paused
@@ -206,8 +221,23 @@ final class DaemonIPCClient: ObservableObject {
                 switch message {
                 case .status(let newStatus):
                     Task { @MainActor [weak self] in
-                        self?.status = newStatus
-                        self?.isConnected = true
+                        guard let self else { return }
+                        let wasConnected = self.isConnected
+                        self.status = newStatus
+                        self.isConnected = true
+                        if !wasConnected {
+                            self.refreshHelperInstalledStatus()
+                        }
+                        // If using the built-in SMAppService daemon and the app was upgraded,
+                        // ask the daemon to exit cleanly so launchd KeepAlive automatically respawns
+                        // the new binary from inside the updated .app bundle with zero password prompts.
+                        if !self.didAttemptAutoReload,
+                           !self.hasLegacyExternalHelper,
+                           self.builtInHelperStatus == .enabled,
+                           newStatus.daemonVersion != WiFiChillShieldConstants.daemonVersion {
+                            self.didAttemptAutoReload = true
+                            self.reloadDaemon()
+                        }
                     }
                 case .ack:
                     break
@@ -220,7 +250,7 @@ final class DaemonIPCClient: ObservableObject {
         closeConnectionOnIOQueue()
         Task { @MainActor [weak self] in
             self?.isConnected = false
-            self?.helperInstalled = HelperInstaller.isHelperInstalled()
+            self?.refreshHelperInstalledStatus()
         }
         scheduleReconnectOnIOQueue()
     }

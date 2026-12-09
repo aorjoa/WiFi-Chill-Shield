@@ -11,7 +11,8 @@ final class IPCProtocolTests: XCTestCase {
             .setDisableIPv6(false),
             .forceReprobe,
             .restoreAndPauseForQuit,
-            .resumeFromAppLaunch
+            .resumeFromAppLaunch,
+            .reloadDaemon
         ]
         for command in commands {
             let line = try IPCFraming.encodeLine(command)

@@ -210,7 +210,7 @@ public struct ProtectionStateMachine: Sendable {
 
             switch result {
             case .clear:
-                captivePortalURL = nil
+                // Keep captivePortalURL until DoH verification actually succeeds (so fallback keeps the real portal URL)
                 state = .verifyingDoH
                 return [.cancelTimers, .runDoHVerification]
 
